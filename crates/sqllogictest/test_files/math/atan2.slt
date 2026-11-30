@@ -169,8 +169,8 @@ NULL
 
 # atan2 is null-intolerant, as in Spark: a NULL argument makes every row NULL
 query RR
-SELECT atan2(column1, NULL::double), atan2(NULL::double, column1)
-FROM VALUES (1.0::double), (NULL::double);
+SELECT atan2(column1, CAST(NULL AS double)), atan2(CAST(NULL AS double), column1)
+FROM VALUES (CAST(1.0 AS double)), (CAST(NULL AS double));
 ----
 NULL NULL
 NULL NULL

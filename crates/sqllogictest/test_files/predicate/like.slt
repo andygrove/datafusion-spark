@@ -72,8 +72,8 @@ NULL
 
 # like is null-intolerant, as in Spark: a NULL argument makes every row NULL
 query B
-SELECT like(column1, NULL::string)
-FROM VALUES ('Spark SQL'::string), (NULL::string);
+SELECT like(column1, CAST(NULL AS string))
+FROM VALUES (CAST('Spark SQL' AS string)), (CAST(NULL AS string));
 ----
 NULL
 NULL

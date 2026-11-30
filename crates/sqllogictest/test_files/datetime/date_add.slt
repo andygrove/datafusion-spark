@@ -83,7 +83,7 @@ SELECT date_add(DATE '2024-01-01', 1);
 
 # date_add is null-intolerant, as in Spark: a NULL argument makes every row NULL
 query D
-SELECT date_add(column1, NULL::int)
+SELECT date_add(column1, CAST(NULL AS int))
 FROM VALUES (DATE '2024-01-01'), (NULL);
 ----
 NULL

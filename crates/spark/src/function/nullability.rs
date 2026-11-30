@@ -115,24 +115,29 @@ impl SparkNullability {
         if !args.iter().any(is_null_literal) {
             return Ok(ExprSimplifyResult::Original(args));
         }
-        let arg_fields = args
-            .iter()
-            .map(|arg| Ok(arg.to_field(info.schema())?.1))
-            .collect::<Result<Vec<_>>>()?;
-        let scalar_arguments = args
-            .iter()
-            .map(|arg| match arg {
-                Expr::Literal(value, _) => Some(value),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let return_field = func.return_field_from_args(ReturnFieldArgs {
-            arg_fields: &arg_fields,
-            scalar_arguments: &scalar_arguments,
-        })?;
-        match ScalarValue::try_new_null(return_field.data_type()) {
+        // Simplification is only an optimization, so an argument whose field cannot be
+        // resolved (for example an expression that has not been type coerced yet) or a
+        // return type that has no NULL `ScalarValue` leaves the call to `invoke_with_args`.
+        let null = (|| -> Result<ScalarValue> {
+            let arg_fields = args
+                .iter()
+                .map(|arg| Ok(arg.to_field(info.schema())?.1))
+                .collect::<Result<Vec<_>>>()?;
+            let scalar_arguments = args
+                .iter()
+                .map(|arg| match arg {
+                    Expr::Literal(value, _) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let return_field = func.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &scalar_arguments,
+            })?;
+            ScalarValue::try_new_null(return_field.data_type())
+        })();
+        match null {
             Ok(null) => Ok(ExprSimplifyResult::Simplified(lit(null))),
-            // A type that has no NULL `ScalarValue` is left to `invoke_with_args`
             Err(_) => Ok(ExprSimplifyResult::Original(args)),
         }
     }
@@ -253,6 +258,20 @@ mod tests {
             };
             assert_eq!(original, args);
         }
+    }
+
+    /// Simplification is only an optimization, so an argument that cannot be resolved
+    /// (as when an expression has not been type coerced) leaves the call unchanged.
+    #[test]
+    fn test_simplify_keeps_arguments_when_a_field_cannot_be_resolved() {
+        let args = vec![lit(ScalarValue::Utf8(None)), col("missing")];
+        let result = SparkNullability::null_intolerant()
+            .simplify(&SparkAscii::new(), args.clone(), &schema())
+            .unwrap();
+        let ExprSimplifyResult::Original(original) = result else {
+            panic!("expected the arguments unchanged");
+        };
+        assert_eq!(original, args);
     }
 
     /// The return field of `func` for arguments of `types`, where only the argument at

@@ -82,7 +82,7 @@ SELECT date_sub(DATE '2024-01-01', 1);
 
 # date_sub is null-intolerant, as in Spark: a NULL argument makes every row NULL
 query D
-SELECT date_sub(column1, NULL::int)
+SELECT date_sub(column1, CAST(NULL AS int))
 FROM VALUES (DATE '2024-01-01'), (NULL);
 ----
 NULL

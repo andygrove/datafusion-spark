@@ -363,8 +363,8 @@ NULL NULL
 
 # substring is null-intolerant, as in Spark: a NULL argument makes every row NULL
 query TT
-SELECT substring(column1, NULL::int), substring(column1, 2::int, NULL::int)
-FROM VALUES ('Spark SQL'::string), (NULL::string);
+SELECT substring(column1, CAST(NULL AS int)), substring(column1, CAST(2 AS int), CAST(NULL AS int))
+FROM VALUES (CAST('Spark SQL' AS string)), (CAST(NULL AS string));
 ----
 NULL NULL
 NULL NULL
@@ -373,7 +373,7 @@ NULL NULL
 # Spark's NullPropagation does. Without the simplifier the call is planned as written.
 skipif evaluate
 query TT
-EXPLAIN SELECT substring(column1, NULL::int) FROM VALUES ('Spark SQL'::string);
+EXPLAIN SELECT substring(column1, CAST(NULL AS int)) FROM VALUES (CAST('Spark SQL' AS string));
 ----
 logical_plan
 01)Projection: Utf8View(NULL) AS substring(column1,NULL)

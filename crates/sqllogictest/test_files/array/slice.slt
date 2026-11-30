@@ -148,7 +148,7 @@ SELECT slice(array(1, 2, 3, 4), 2, 2), arrow_typeof(slice(array(1, 2, 3, 4), 2, 
 
 # slice is null-intolerant, as in Spark: a NULL argument makes every row NULL
 query ??
-SELECT slice(column1, NULL::int, 2::int), slice(column1, 1::int, NULL::int)
+SELECT slice(column1, CAST(NULL AS int), CAST(2 AS int)), slice(column1, CAST(1 AS int), CAST(NULL AS int))
 FROM VALUES (array(1, 2, 3)), (NULL);
 ----
 NULL NULL
@@ -157,12 +157,12 @@ NULL NULL
 # NULL wins over an invalid start (0 is otherwise an error), as in Spark, whose
 # TernaryExpression returns NULL before it validates the arguments
 query ?
-SELECT slice(array(1, 2, 3), 0::int, NULL::int);
+SELECT slice(array(1, 2, 3), CAST(0 AS int), CAST(NULL AS int));
 ----
 NULL
 
 query ?
-SELECT slice(column1, 0::int, NULL::int) FROM VALUES (array(1, 2, 3));
+SELECT slice(column1, CAST(0 AS int), CAST(NULL AS int)) FROM VALUES (array(1, 2, 3));
 ----
 NULL
 
@@ -171,7 +171,7 @@ NULL
 # The EXPLAIN output shows a NULL list as an empty value, the value query above shows NULL.
 skipif evaluate
 query TT
-EXPLAIN SELECT slice(column1, 0::int, NULL::int) FROM VALUES (array(1, 2, 3));
+EXPLAIN SELECT slice(column1, CAST(0 AS int), CAST(NULL AS int)) FROM VALUES (array(1, 2, 3));
 ----
 logical_plan
 01)Projection: List() AS slice(column1,Int64(0),NULL)
