@@ -175,3 +175,11 @@ true
 NULL
 NULL
 false
+
+# contains is null-intolerant, as in Spark: a NULL argument makes every row NULL
+query BB
+SELECT contains(column1, CAST(NULL AS string)), contains(CAST(NULL AS string), column1)
+FROM VALUES (CAST('Spark SQL' AS string)), (CAST(NULL AS string));
+----
+NULL NULL
+NULL NULL
