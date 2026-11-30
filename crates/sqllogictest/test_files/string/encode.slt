@@ -89,7 +89,7 @@ feffd83dde00
 
 # UTF-16: an empty string encodes to an empty binary, with no BOM (Spark)
 query I
-SELECT octet_length(encode(''::string, 'utf-16'::string));
+SELECT octet_length(encode(CAST('' AS string), CAST('utf-16' AS string)));
 ----
 0
 
@@ -100,7 +100,7 @@ SELECT octet_length(encode(s, 'utf-16')), octet_length(encode(s, 'utf-16le')) FR
 4 2
 
 query ?
-SELECT encode('a'::string, 'utf-16'::string);
+SELECT encode(CAST('a' AS string), CAST('utf-16' AS string));
 ----
 feff0061
 
