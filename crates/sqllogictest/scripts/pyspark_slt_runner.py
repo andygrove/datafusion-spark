@@ -49,7 +49,7 @@ LABEL = "spark"
 #     # xfail spark<4.0: <reason>
 #
 # The second form applies only to the Spark versions that match every
-# comma-separated condition, such as `>=4.0, <4.2`. A record can have several
+# comma-separated condition, such as `>=4.0, <=4.2`. A record can have several
 # markers, and the first that matches the Spark version applies.
 #
 # The Rust sqllogictest parser rejects directives it does not know, so the

@@ -30,8 +30,9 @@ python3 -m venv /tmp/pyspark-4.2
 /tmp/pyspark-4.2/bin/pip install -r crates/sqllogictest/scripts/requirements.txt
 ```
 
-For Spark 3.5, install `requirements-spark-3.5.txt` into a second virtual
-environment, and run the runner with that environment's Python:
+For Spark 3.5, which supports Java 17 but not 21, install
+`requirements-spark-3.5.txt` into a second virtual environment, and run the
+runner with that environment's Python:
 
 ```shell
 python3 -m venv /tmp/pyspark-3.5
