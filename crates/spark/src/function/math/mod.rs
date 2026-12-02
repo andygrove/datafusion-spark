@@ -13,6 +13,8 @@ pub mod divide;
 pub mod expm1;
 pub mod factorial;
 mod fdlibm;
+#[cfg(test)]
+mod fdlibm_tests;
 pub mod floor;
 pub mod greatest_least;
 pub mod hex;
