@@ -14,9 +14,11 @@ pub mod expm1;
 pub mod factorial;
 mod fdlibm;
 pub mod floor;
+pub mod greatest_least;
 pub mod hex;
 pub mod hypot;
 pub mod log;
+pub mod log1p;
 pub mod modulus;
 pub mod negative;
 pub mod positive;
@@ -37,12 +39,13 @@ make_udf_function!(ceil::SparkCeil, ceil);
 make_udf_function!(expm1::SparkExpm1, expm1);
 make_udf_function!(factorial::SparkFactorial, factorial);
 make_udf_function!(floor::SparkFloor, floor);
+make_udf_function!(greatest_least::SparkGreatest, greatest);
+make_udf_function!(greatest_least::SparkLeast, least);
 make_udf_function!(hex::SparkHex, hex);
 make_udf_function!(hypot::SparkHypot, hypot);
 make_udf_function!(log::SparkLn, ln);
 make_udf_function!(log::SparkLog, log);
 make_udf_function!(log::SparkLog10, log10);
-make_udf_function!(log::SparkLog1p, log1p);
 make_udf_function!(log::SparkLog2, log2);
 make_udf_function!(modulus::SparkMod, modulus);
 make_udf_function!(modulus::SparkPmod, pmod);
@@ -58,6 +61,7 @@ make_udf_function!(negative::SparkNegative, negative);
 make_udf_function!(bin::SparkBin, bin);
 make_udf_function!(bround::SparkBRound, bround);
 make_udf_function!(divide::SparkDivide, spark_divide);
+make_udf_function!(log1p::SparkLog1p, log1p);
 
 pub mod expr_fn {
     use datafusion_functions::export_functions;
@@ -72,6 +76,16 @@ pub mod expr_fn {
         arg1
     ));
     export_functions!((floor, "Returns floor of expr.", arg1));
+    export_functions!((
+        greatest,
+        "Returns the greatest value of all arguments, skipping nulls.",
+        args,
+    ));
+    export_functions!((
+        least,
+        "Returns the least value of all arguments, skipping nulls.",
+        args,
+    ));
     export_functions!((hex, "Computes hex value of the given column.", arg1));
     export_functions!((hypot, "Returns sqrt(a^2 + b^2) without intermediate overflow or underflow.", arg1 arg2));
     export_functions!((
@@ -89,7 +103,6 @@ pub mod expr_fn {
         "Returns the base 10 logarithm of expr, or NULL if expr <= 0.",
         arg1
     ));
-    export_functions!((log1p, "Returns ln(1 + expr), or NULL if expr <= -1.", arg1));
     export_functions!((
         log2,
         "Returns the base 2 logarithm of expr, or NULL if expr <= 0.",
@@ -132,6 +145,11 @@ pub mod expr_fn {
         "Rounds the value of expr to scale decimal places using HALF_EVEN rounding mode.",
         arg1 arg2
     ));
+    export_functions!((
+        log1p,
+        "Returns the natural logarithm of 1 plus the given value, computed accurately for values near zero. Returns NULL when the input is less than or equal to -1.",
+        arg1
+    ));
 }
 
 pub fn functions() -> Vec<Arc<ScalarUDF>> {
@@ -142,12 +160,13 @@ pub fn functions() -> Vec<Arc<ScalarUDF>> {
         expm1(),
         factorial(),
         floor(),
+        greatest(),
+        least(),
         hex(),
         hypot(),
         ln(),
         log(),
         log10(),
-        log1p(),
         log2(),
         modulus(),
         pmod(),
@@ -163,5 +182,6 @@ pub fn functions() -> Vec<Arc<ScalarUDF>> {
         bin(),
         bround(),
         spark_divide(),
+        log1p(),
     ]
 }

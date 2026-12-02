@@ -57,13 +57,16 @@ let ctx = SessionContext::new_with_state(state);
 let df = ctx.sql("SELECT sha2('Spark', 256)").await?;
 ```
 
-See the [crate README](crates/spark/README.md) and the [API documentation](https://docs.rs/datafusion-spark)
+See the [function reference](docs/functions/README.md) for the documented functions, the
+[crate README](crates/spark/README.md) and the [API documentation](https://docs.rs/datafusion-spark)
 for more.
 
 ## Repository layout
 
 - `crates/spark` – the `datafusion-spark` crate
 - `crates/sqllogictest` – SQL logic tests for the Spark functions
+- `crates/cli` – `datafusion-spark-cli`, a SQL shell with the Spark functions registered
+  (`cargo run -p datafusion-spark-cli`)
 - `.ai/skills` – agent skills for working on this repository (see `AGENTS.md`)
 
 ## Building and testing

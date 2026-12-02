@@ -46,7 +46,8 @@
 //! * one accessor per function (for example `function::hash::sha2()`) returning the UDF
 //!
 //! Not every Spark function is implemented yet; coverage is growing. The
-//! [`datafusion-spark` epic] tracks progress.
+//! [`datafusion-spark` epic] tracks progress. The [function reference] lists
+//! the documented functions with their descriptions, arguments and examples.
 //!
 //! # Semantics and caveats
 //!
@@ -71,6 +72,7 @@
 //! [Apache DataFusion]: https://datafusion.apache.org/
 //! [Apache DataFusion Comet]: https://datafusion.apache.org/comet/
 //! [`datafusion-spark` epic]: https://github.com/apache/datafusion/issues/15914
+//! [function reference]: https://github.com/apache/datafusion-spark/blob/main/docs/functions/README.md
 //!
 //! # Example: using all function packages
 //!
@@ -217,6 +219,7 @@ pub mod expr_fn {
     pub use super::function::r#struct::expr_fn::*;
     pub use super::function::table::expr_fn::*;
     pub use super::function::url::expr_fn::*;
+    pub use super::function::variant::expr_fn::*;
     pub use super::function::window::expr_fn::*;
     pub use super::function::xml::expr_fn::*;
 }
@@ -243,6 +246,7 @@ pub fn all_default_scalar_functions() -> Vec<Arc<ScalarUDF>> {
         .chain(function::string::functions())
         .chain(function::r#struct::functions())
         .chain(function::url::functions())
+        .chain(function::variant::functions())
         .chain(function::xml::functions())
         .collect::<Vec<_>>()
 }

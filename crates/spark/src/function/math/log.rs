@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Spark-compatible logarithm functions: `ln`, `log10`, `log2`, `log1p` and `log`.
+//! Spark-compatible logarithm functions: `ln`, `log10`, `log2` and `log`.
+//! `log1p` is in the `log1p` module.
 //!
 //! Spark follows Hive here: an input at or below the function's asymptote
-//! (0 for `ln`, `log10`, `log2` and both arguments of `log`, -1 for `log1p`)
+//! (0 for `ln`, `log10`, `log2` and both arguments of `log`)
 //! returns NULL instead of the NaN or -Infinity that IEEE 754 gives. NaN is
 //! not below the asymptote, so a NaN input returns NaN.
 //!
@@ -226,34 +227,6 @@ pub struct SparkLog2 {
 // base 2 logarithm, which differs in the last bit for some inputs.
 // `StrictMath.log(2.0)` is exactly `LN_2`.
 unary_log_udf!(SparkLog2, "log2", 0.0, |x: f64| fdlibm::log(x) / LN_2);
-
-/// Spark-compatible `log1p` expression.
-///
-/// <https://spark.apache.org/docs/latest/api/sql/index.html#log1p>
-#[user_doc(
-    doc_section(label = "Math Functions"),
-    description = "Returns `ln(1 + expr)` as a DOUBLE, computed without the precision loss of \
-        adding 1 to `expr` when `expr` is close to 0. DataFusion has no built-in `log1p`. Numeric \
-        and string arguments are cast to DOUBLE. An input less than or equal to -1 returns NULL. Returns NULL \
-        if the input is NULL, and NaN if it is NaN.",
-    syntax_example = "log1p(expr)",
-    sql_example = r#"```sql
-> SELECT log1p(0);
-0
-> SELECT log1p(-1);
-NULL
-```"#,
-    argument(
-        name = "expr",
-        description = "Numeric or string expression, cast to DOUBLE. NULL or a number less than or equal to -1 returns NULL."
-    )
-)]
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SparkLog1p {
-    signature: Signature,
-}
-
-unary_log_udf!(SparkLog1p, "log1p", -1.0, fdlibm::log1p);
 
 /// Spark-compatible `log` expression.
 ///
