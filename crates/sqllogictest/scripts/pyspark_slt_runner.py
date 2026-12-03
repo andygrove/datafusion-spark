@@ -271,7 +271,7 @@ def parse_slt(path: Path) -> list[Record]:
 # ---------------------------------------------------------------------------
 # Translating DataFusion SQL to Spark SQL
 #
-# Spark 4.2 parses most of these files as written.
+# Spark parses most of the SQL as written.
 # Only a few renames are applied here, and `arrow_cast` and `spark_cast`
 # become a CAST (see below). Anything else Spark cannot parse, and any function
 # Spark does not have (such as `arrow_typeof`), is skipped.
