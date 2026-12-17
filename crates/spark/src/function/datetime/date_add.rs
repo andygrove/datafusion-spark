@@ -10,15 +10,17 @@ use arrow::datatypes::{DataType, Date32Type, FieldRef};
 use datafusion_common::cast::{
     as_date32_array, as_int8_array, as_int16_array, as_int32_array,
 };
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::{
-    ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
-    Signature, TypeSignature, Volatility,
+    ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
 use datafusion_macros::user_doc;
 
+use crate::function::implicit_cast::{SparkInputType, SparkInputTypes};
 use crate::function::nullability::{SparkNullability, spark_nullability};
 
 /// Spark's `DateAdd` is a null-intolerant `BinaryExpression`.
@@ -33,21 +35,22 @@ const NULLABILITY: SparkNullability = SparkNullability::null_intolerant();
         A negative `num_days` moves the date backwards. DataFusion has no built-in `date_add`. \
         Returns NULL if either input is NULL. \
         The arithmetic wraps around on overflow instead of returning an error. \
-        `num_days` must be INT, SMALLINT or TINYINT. Integer literals are BIGINT in DataFusion, \
-        so cast them (for example `1::INT`; see [#97](https://github.com/apache/datafusion-spark/issues/97)). `start_date` must be a DATE; strings are not implicitly cast as they are in Spark ([#41](https://github.com/apache/datafusion-spark/issues/41)).",
+        `num_days` is an INT, SMALLINT or TINYINT, and other numbers are cast to INT, as in Spark, \
+        so an integer literal, which is BIGINT in DataFusion, is accepted. \
+        A TIMESTAMP `start_date` is cast to DATE in the session time zone (`datafusion.execution.time_zone`, UTC when unset), and a STRING is cast to DATE.",
     syntax_example = "date_add(start_date, num_days)",
     alternative_syntax = "dateadd(start_date, num_days)",
     sql_example = r#"```sql
-> SELECT date_add(DATE '2016-07-30', 1::INT);
+> SELECT date_add(DATE '2016-07-30', 1);
 2016-07-31
-> SELECT date_add(DATE '2016-07-30', -5::INT);
+> SELECT date_add(DATE '2016-07-30', -5);
 2016-07-25
 > SELECT date_add(DATE '2016-07-30', NULL::INT);
 NULL
 ```"#,
     argument(
         name = "start_date",
-        description = "DATE expression. NULL returns NULL."
+        description = "DATE expression, or a TIMESTAMP or STRING that is cast to DATE. NULL returns NULL."
     ),
     argument(
         name = "num_days",
@@ -56,7 +59,7 @@ NULL
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkDateAdd {
-    signature: Signature,
+    input_types: SparkInputTypes,
     aliases: Vec<String>,
 }
 
@@ -69,14 +72,19 @@ impl Default for SparkDateAdd {
 impl SparkDateAdd {
     pub fn new() -> Self {
         Self {
-            signature: Signature::one_of(
+            // A TIMESTAMP is cast to DATE in `datafusion.execution.time_zone`.
+            input_types: SparkInputTypes::new(
                 vec![
-                    TypeSignature::Exact(vec![DataType::Date32, DataType::Int8]),
-                    TypeSignature::Exact(vec![DataType::Date32, DataType::Int16]),
-                    TypeSignature::Exact(vec![DataType::Date32, DataType::Int32]),
+                    SparkInputType::Date,
+                    SparkInputType::OneOf(vec![
+                        SparkInputType::Integer,
+                        SparkInputType::Short,
+                        SparkInputType::Byte,
+                    ]),
                 ],
-                Volatility::Immutable,
-            ),
+                Volatility::Stable,
+            )
+            .with_spark_casts(),
             aliases: vec!["dateadd".to_string()],
         }
     }
@@ -92,7 +100,19 @@ impl ScalarUDFImpl for SparkDateAdd {
     }
 
     fn signature(&self) -> &Signature {
-        &self.signature
+        self.input_types.signature()
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        self.input_types.coerce(self.name(), arg_types)
+    }
+
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let input_types = self.input_types.with_config(config)?;
+        Some(ScalarUDF::from(Self {
+            input_types,
+            ..Self::new()
+        }))
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
@@ -110,7 +130,10 @@ impl ScalarUDFImpl for SparkDateAdd {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        make_scalar_function(spark_date_add, vec![])(&args.args)
+        let args = self
+            .input_types
+            .cast_args(args.args, &args.config_options)?;
+        make_scalar_function(spark_date_add, vec![])(&args)
     }
 }
 
