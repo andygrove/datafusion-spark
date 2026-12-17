@@ -177,6 +177,10 @@ SELECT weekday(arrow_cast('2024-01-07T20:00:00', 'Timestamp(Microsecond, None)')
 statement ok
 reset datafusion.execution.time_zone;
 
+# Error: Spark cannot cast a TIME to a DATE
+statement error \[DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE\] The first parameter of `weekday` requires the "DATE" type, however it has the type "TIME\(6\)"
+SELECT weekday(CAST('12:00:00' AS TIME));
+
 # Error: wrong argument type (integer)
 statement error \[DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE\] The first parameter of `weekday` requires the "DATE" type, however it has the type "BIGINT"
 SELECT weekday(123);

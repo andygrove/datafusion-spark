@@ -73,7 +73,7 @@ NULL
 
 ## `date_add`
 
-Returns the date that is `num_days` days after `start_date`. A negative `num_days` moves the date backwards. DataFusion has no built-in `date_add`. Returns NULL if either input is NULL. The arithmetic wraps around on overflow instead of returning an error. `num_days` is an INT, SMALLINT or TINYINT, and other numbers are cast to INT, as in Spark, so an integer literal, which is BIGINT in DataFusion, is accepted. A TIMESTAMP `start_date` is cast to DATE in the session time zone (`datafusion.execution.time_zone`, UTC when unset), and a STRING is cast to DATE.
+Returns the date that is `num_days` days after `start_date`. A negative `num_days` moves the date backwards. DataFusion has no built-in `date_add`. Returns NULL if either input is NULL. The arithmetic wraps around on overflow instead of returning an error. `num_days` is an INT, SMALLINT or TINYINT, or a STRING that is cast to INT. A BIGINT is cast to INT too, because integer literals are BIGINT in DataFusion, where Spark rejects it. Other types are an error, as in Spark. A TIMESTAMP `start_date` is cast to DATE in the session time zone (`datafusion.execution.time_zone`, UTC when unset), and a STRING is cast to DATE.
 
 ```sql
 date_add(start_date, num_days)
@@ -200,7 +200,7 @@ datepart(field, source)
 
 ## `date_sub`
 
-Returns the date that is `num_days` days before `start_date`. A negative `num_days` moves the date forwards. DataFusion has no built-in `date_sub`. Returns NULL if either input is NULL. The arithmetic wraps around on overflow instead of returning an error. `num_days` is an INT, SMALLINT or TINYINT, and other numbers are cast to INT, as in Spark, so an integer literal, which is BIGINT in DataFusion, is accepted. A TIMESTAMP `start_date` is cast to DATE in the session time zone (`datafusion.execution.time_zone`, UTC when unset), and a STRING is cast to DATE.
+Returns the date that is `num_days` days before `start_date`. A negative `num_days` moves the date forwards. DataFusion has no built-in `date_sub`. Returns NULL if either input is NULL. The arithmetic wraps around on overflow instead of returning an error. `num_days` is an INT, SMALLINT or TINYINT, or a STRING that is cast to INT. A BIGINT is cast to INT too, because integer literals are BIGINT in DataFusion, where Spark rejects it. Other types are an error, as in Spark. A TIMESTAMP `start_date` is cast to DATE in the session time zone (`datafusion.execution.time_zone`, UTC when unset), and a STRING is cast to DATE.
 
 ```sql
 date_sub(start_date, num_days)

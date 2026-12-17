@@ -83,6 +83,20 @@ SELECT date_sub(DATE '2024-01-01', 1);
 ----
 2023-12-31
 
+# A STRING num_days is cast to INT
+query D
+SELECT date_sub(DATE '2024-01-01', '2');
+----
+2023-12-30
+
+# Spark does not cast a fractional num_days to INT: date_add and date_sub are not
+# ImplicitCastInputTypes
+statement error \[DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE\] The second parameter of `date_sub` requires the \("INT" or "SMALLINT" or "TINYINT"\) type, however it has the type "DECIMAL\(2,1\)"
+SELECT date_sub(DATE '2024-01-01', CAST(1.5 AS DECIMAL(2,1)));
+
+statement error \[DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE\] The second parameter of `date_sub` requires the \("INT" or "SMALLINT" or "TINYINT"\) type, however it has the type "DOUBLE"
+SELECT date_sub(DATE '2024-01-01', CAST(1.5 AS DOUBLE));
+
 # date_sub is null-intolerant, as in Spark: a NULL argument makes every row NULL
 query D
 SELECT date_sub(column1, CAST(NULL AS int))

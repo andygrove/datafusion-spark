@@ -14,12 +14,13 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::{
     ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    ScalarUDFImpl, Signature,
 };
 use datafusion_functions::utils::make_scalar_function;
 use datafusion_macros::user_doc;
 
-use crate::function::implicit_cast::{SparkInputType, SparkInputTypes};
+use super::date_add::{coerce_date_and_days, date_and_days_input_types};
+use crate::function::implicit_cast::SparkInputTypes;
 use crate::function::nullability::{SparkNullability, spark_nullability};
 
 /// Spark's `DateSub` is a null-intolerant `BinaryExpression`.
@@ -34,8 +35,8 @@ const NULLABILITY: SparkNullability = SparkNullability::null_intolerant();
         A negative `num_days` moves the date forwards. DataFusion has no built-in `date_sub`. \
         Returns NULL if either input is NULL. \
         The arithmetic wraps around on overflow instead of returning an error. \
-        `num_days` is an INT, SMALLINT or TINYINT, and other numbers are cast to INT, as in Spark, \
-        so an integer literal, which is BIGINT in DataFusion, is accepted. \
+        `num_days` is an INT, SMALLINT or TINYINT, or a STRING that is cast to INT. A BIGINT is cast to INT too, \
+        because integer literals are BIGINT in DataFusion, where Spark rejects it. Other types are an error, as in Spark. \
         A TIMESTAMP `start_date` is cast to DATE in the session time zone (`datafusion.execution.time_zone`, UTC when unset), and a STRING is cast to DATE.",
     syntax_example = "date_sub(start_date, num_days)",
     sql_example = r#"```sql
@@ -69,19 +70,7 @@ impl Default for SparkDateSub {
 impl SparkDateSub {
     pub fn new() -> Self {
         Self {
-            // A TIMESTAMP is cast to DATE in `datafusion.execution.time_zone`.
-            input_types: SparkInputTypes::new(
-                vec![
-                    SparkInputType::Date,
-                    SparkInputType::OneOf(vec![
-                        SparkInputType::Integer,
-                        SparkInputType::Short,
-                        SparkInputType::Byte,
-                    ]),
-                ],
-                Volatility::Stable,
-            )
-            .with_spark_casts(),
+            input_types: date_and_days_input_types(),
         }
     }
 }
@@ -96,7 +85,7 @@ impl ScalarUDFImpl for SparkDateSub {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        self.input_types.coerce(self.name(), arg_types)
+        coerce_date_and_days(&self.input_types, self.name(), arg_types)
     }
 
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {

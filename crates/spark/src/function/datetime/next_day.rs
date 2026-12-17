@@ -69,7 +69,6 @@ impl Default for SparkNextDay {
 impl SparkNextDay {
     pub fn new() -> Self {
         Self {
-            // A TIMESTAMP is cast to DATE in `datafusion.execution.time_zone`.
             input_types: SparkInputTypes::new(
                 vec![SparkInputType::Date, SparkInputType::String],
                 Volatility::Stable,

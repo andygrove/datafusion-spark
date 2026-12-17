@@ -62,7 +62,6 @@ impl Default for SparkDateDiff {
 impl SparkDateDiff {
     pub fn new() -> Self {
         Self {
-            // A TIMESTAMP is cast to DATE in `datafusion.execution.time_zone`.
             input_types: SparkInputTypes::new(
                 vec![SparkInputType::Date, SparkInputType::Date],
                 Volatility::Stable,
@@ -94,7 +93,7 @@ impl ScalarUDFImpl for SparkDateDiff {
         let input_types = self.input_types.with_config(config)?;
         Some(ScalarUDF::from(Self {
             input_types,
-            ..Self::new()
+            aliases: self.aliases.clone(),
         }))
     }
 
