@@ -6,9 +6,8 @@
 //!
 //! Keywords and operators are not enums: a token is a kind and a slice of the
 //! source, and the parser matches keywords by their text. A
-//! [`ParserExtension`](crate::parser::ParserExtension) can therefore add
-//! keywords without touching this module, and new operators through
-//! [`ParserExtension::lex_token`](crate::parser::ParserExtension::lex_token).
+//! [`ParserExtension`] can therefore add keywords without touching this module,
+//! and new operators through [`ParserExtension::lex_token`].
 //!
 //! The rules follow Spark's `SqlBaseLexer.g4`:
 //!
