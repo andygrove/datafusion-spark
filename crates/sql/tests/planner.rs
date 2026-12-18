@@ -475,3 +475,120 @@ async fn parser_and_planner_extensions() {
     // The core parser does not know the statement.
     assert!(SparkSql::new().parse("SHOW ROW COUNT u").is_err());
 }
+
+/// One row of one column, as text.
+async fn scalar(sql: &str) -> String {
+    let table = query(sql).await;
+    let row = table
+        .lines()
+        .nth(3)
+        .unwrap_or_else(|| panic!("{sql}\n{table}"));
+    row.trim_matches(|c| c == '|' || c == ' ').to_string()
+}
+
+/// Spark widens a `DECIMAL` mixed with a `FLOAT` or `DOUBLE` to `DOUBLE`,
+/// where DataFusion would pick a `DECIMAL`. The cases follow the Spark tests
+/// in apache/datafusion#27213.
+#[tokio::test]
+async fn decimal_mixed_with_double_is_double() {
+    // Comparisons do not round the double to a decimal.
+    for sql in [
+        "SELECT CAST(1e-20 AS DOUBLE) > 0.0",
+        "SELECT arrow_cast(1e-20, 'Dictionary(Int32, Float64)') > 0.0",
+        "SELECT CAST(1e-20 AS DOUBLE) IN (0.0, CAST(1e-20 AS DOUBLE))",
+        "SELECT CAST(1e-20 AS DOUBLE) BETWEEN 0.0 AND 1.0",
+        "SELECT CASE CAST(1e-20 AS DOUBLE) WHEN 0.0 THEN false ELSE true END",
+    ] {
+        assert_eq!(scalar(sql).await, "true", "{sql}");
+    }
+
+    // NaN and doubles beyond the decimal's range survive.
+    assert_eq!(
+        scalar(
+            "SELECT count(*) FROM VALUES (CAST(1e20 AS DOUBLE)), (CAST('NaN' AS DOUBLE)) AS t(x) \
+             WHERE x > 0.5"
+        )
+        .await,
+        "2"
+    );
+    assert_eq!(
+        scalar(
+            "SELECT count(*) FROM VALUES (COALESCE(CAST('NaN' AS DOUBLE), 1.5)), \
+             (COALESCE(CAST(1e20 AS DOUBLE), 1.5)), (1.0) AS t(x) WHERE x > 0.5"
+        )
+        .await,
+        "3"
+    );
+
+    for (sql, expected) in [
+        (
+            "SELECT CASE WHEN true THEN CAST(1 AS DOUBLE) ELSE 1.5 END",
+            DataType::Float64,
+        ),
+        (
+            "SELECT COALESCE(CAST('NaN' AS DOUBLE), 1.5)",
+            DataType::Float64,
+        ),
+        (
+            "SELECT COALESCE(1.5, CAST(NULL AS FLOAT))",
+            DataType::Float64,
+        ),
+        ("SELECT if(true, 1.5, CAST(2 AS DOUBLE))", DataType::Float64),
+        ("SELECT 1.5 * CAST(2 AS DOUBLE)", DataType::Float64),
+        // Without a FLOAT or DOUBLE, decimals keep Spark's decimal arithmetic.
+        ("SELECT 1.5 + 1", DataType::Decimal128(12, 1)),
+        (
+            "SELECT x FROM (SELECT CAST(1 AS DOUBLE) AS x UNION ALL SELECT 1.5) t",
+            DataType::Float64,
+        ),
+        (
+            "SELECT x FROM (SELECT 1.5 AS x INTERSECT SELECT CAST(1.5 AS DOUBLE)) t",
+            DataType::Float64,
+        ),
+        // An explicit cast is kept.
+        (
+            "SELECT x FROM VALUES (CAST(COALESCE(CAST(1 AS DOUBLE), 1.5) AS DECIMAL(5,2))) AS t(x)",
+            DataType::Decimal128(5, 2),
+        ),
+    ] {
+        assert_eq!(types(sql).await, vec![expected], "{sql}");
+    }
+
+    // Each VALUES column is widened on its own.
+    assert_eq!(
+        types(
+            "SELECT x, y FROM VALUES (1.25, 1.25), (2.5e0, 2.5), (NULL, NULL) AS t(x, y)"
+        )
+        .await,
+        vec![DataType::Float64, DataType::Decimal128(3, 2)]
+    );
+
+    // An insert still casts to the column's type.
+    let ctx = context().await;
+    run(&ctx, "CREATE TABLE target (x DECIMAL(5,2))").await;
+    run(
+        &ctx,
+        "INSERT INTO target VALUES (COALESCE(CAST(1 AS DOUBLE), 1.5))",
+    )
+    .await;
+    assert!(run(&ctx, "SELECT x FROM target").await.contains("| 1.00 |"));
+}
+
+#[tokio::test]
+async fn out_of_range_literals_and_table_function_arguments() {
+    assert!(
+        error("SELECT 1e999")
+            .await
+            .contains("out of range for DOUBLE")
+    );
+    assert!(
+        error("SELECT 1e39F")
+            .await
+            .contains("out of range for FLOAT")
+    );
+    // `generate_series` takes BIGINTs, and Spark types `1` as an INT.
+    assert_eq!(
+        lines(&query("SELECT value FROM generate_series(1, 3L, 1)").await)[3..6],
+        ["| 1     |", "| 2     |", "| 3     |"]
+    );
+}

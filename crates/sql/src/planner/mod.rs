@@ -10,6 +10,7 @@
 //!
 //! * Identifiers are compared case-insensitively.
 //! * Integer literals are `INT` when they fit, and `1.5` is a `DECIMAL(2,1)`.
+//! * A `DECIMAL` mixed with a `FLOAT` or `DOUBLE` widens to `DOUBLE`.
 //! * `/` on integers returns a `DOUBLE`, `DIV` returns a `BIGINT`.
 //! * `VALUES` columns are named `col1`, `col2`, ...
 //! * `ORDER BY` puts nulls first for ascending order and last for descending.
@@ -26,6 +27,7 @@
 //! # }
 //! ```
 
+mod coercion;
 mod expr;
 mod literal;
 mod query;

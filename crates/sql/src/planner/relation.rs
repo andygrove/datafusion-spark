@@ -243,7 +243,10 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     "Table function {function} only takes positional arguments"
                 ),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .map(|arg| widen_integer(arg, &empty))
+            .collect();
         let source = self.context.get_table_function_source(&function, args)?;
         LogicalPlanBuilder::scan(TableReference::bare(function), source, None)?.build()
     }
@@ -272,6 +275,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
+        let rows = super::coercion::widen_values(rows, &empty);
         let plan = LogicalPlanBuilder::values(rows)?.build()?;
         let names: Vec<String> =
             match values.alias.as_ref().filter(|a| !a.columns.is_empty()) {
@@ -412,4 +416,16 @@ fn ctes_lookup(ctx: &PlannerContext, name: &ast::Ident) -> Option<Arc<LogicalPla
             .find(|(k, _)| k.eq_ignore_ascii_case(&name.value))
             .map(|(_, v)| Arc::clone(v))
     })
+}
+
+/// Casts an integer table function argument to `BIGINT`. Spark types `1` as
+/// an `INT`, but DataFusion's table functions such as `range` and
+/// `generate_series` take `BIGINT`s.
+fn widen_integer(arg: Expr, schema: &DFSchema) -> Expr {
+    match arg.get_type(schema) {
+        Ok(DataType::Int8 | DataType::Int16 | DataType::Int32) => {
+            datafusion_expr::cast(arg, DataType::Int64)
+        }
+        _ => arg,
+    }
 }

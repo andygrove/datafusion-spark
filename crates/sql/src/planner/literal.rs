@@ -51,12 +51,15 @@ pub(crate) fn number(
         Some(NumberSuffix::BigInt) => {
             ScalarValue::Int64(Some(text.parse().map_err(|_| out_of_range("BIGINT"))?))
         }
-        Some(NumberSuffix::Float) => {
-            ScalarValue::Float32(Some(text.parse().map_err(|_| out_of_range("FLOAT"))?))
-        }
-        Some(NumberSuffix::Double) => {
-            ScalarValue::Float64(Some(text.parse().map_err(|_| out_of_range("DOUBLE"))?))
-        }
+        Some(NumberSuffix::Float) => ScalarValue::Float32(Some(
+            text.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| out_of_range("FLOAT"))?,
+        )),
+        Some(NumberSuffix::Double) => ScalarValue::Float64(Some(
+            finite_double(&text).ok_or_else(|| out_of_range("DOUBLE"))?,
+        )),
         Some(NumberSuffix::Decimal) => decimal(&text)?,
         None if is_integral => {
             if let Ok(v) = text.parse::<i32>() {
@@ -67,11 +70,17 @@ pub(crate) fn number(
                 decimal(&text)?
             }
         }
-        None if digits.contains(['e', 'E']) => {
-            ScalarValue::Float64(Some(text.parse().map_err(|_| out_of_range("DOUBLE"))?))
-        }
+        None if digits.contains(['e', 'E']) => ScalarValue::Float64(Some(
+            finite_double(&text).ok_or_else(|| out_of_range("DOUBLE"))?,
+        )),
         None => decimal(&text)?,
     })
+}
+
+/// Parses a `DOUBLE` literal. Rust reads `1e999` as infinity, but Spark
+/// rejects it as out of range.
+fn finite_double(text: &str) -> Option<f64> {
+    text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Parses a decimal number, which may have an exponent, into a `DECIMAL`

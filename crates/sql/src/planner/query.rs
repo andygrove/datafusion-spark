@@ -856,6 +856,7 @@ fn set_operation(
     right: LogicalPlan,
 ) -> Result<LogicalPlan> {
     let all = quantifier == SetQuantifier::All;
+    let (left, right) = super::coercion::widen_set_operation_inputs(left, right)?;
     match op {
         SetOperator::Union if all => LogicalPlanBuilder::from(left).union(right)?.build(),
         SetOperator::Union => LogicalPlanBuilder::from(left)

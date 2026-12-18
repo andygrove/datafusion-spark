@@ -28,6 +28,9 @@ use datafusion_expr::{
     WindowFunctionDefinition, cast, lit, try_cast,
 };
 
+use super::coercion::{
+    common_type_arguments, widen_decimal_float, widen_decimal_float_from,
+};
 use super::utils::{Lookup, column_expr, lookup_column};
 use super::{PlannerContext, SparkSqlPlanner, literal};
 use crate::ast::{
@@ -142,12 +145,22 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 negated,
                 low,
                 high,
-            } => Ok(Expr::Between(Between::new(
-                Box::new(self.plan_expr_inner(expr, schema, ctx)?),
-                *negated,
-                Box::new(self.plan_expr_inner(low, schema, ctx)?),
-                Box::new(self.plan_expr_inner(high, schema, ctx)?),
-            ))),
+            } => {
+                let operands = vec![
+                    self.plan_expr_inner(expr, schema, ctx)?,
+                    self.plan_expr_inner(low, schema, ctx)?,
+                    self.plan_expr_inner(high, schema, ctx)?,
+                ];
+                let [expr, low, high]: [Expr; 3] = widen_decimal_float(operands, schema)
+                    .try_into()
+                    .expect("three operands");
+                Ok(Expr::Between(Between::new(
+                    Box::new(expr),
+                    *negated,
+                    Box::new(low),
+                    Box::new(high),
+                )))
+            }
             ast::Expr::InList {
                 expr,
                 list,
@@ -231,6 +244,8 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     .as_ref()
                     .map(|e| self.plan_expr_inner(e, schema, ctx).map(Box::new))
                     .transpose()?;
+                let (operand, when_then, else_result) =
+                    widen_case(operand, when_then, else_result, schema);
                 Ok(Expr::Case(Case::new(operand, when_then, else_result)))
             }
             ast::Expr::Cast {
@@ -490,6 +505,23 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 };
             }
         };
+        if operator.is_numerical_operators()
+            || matches!(
+                operator,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsNotDistinctFrom
+            )
+        {
+            let [left, right]: [Expr; 2] = widen_decimal_float(vec![left, right], schema)
+                .try_into()
+                .expect("two operands");
+            return Ok(binary(left, operator, right));
+        }
         Ok(binary(left, operator, right))
     }
 
@@ -531,11 +563,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 matched
             });
         }
-        let expr = self.plan_expr_inner(expr, schema, ctx)?;
-        let list = list
-            .iter()
-            .map(|e| self.plan_expr_inner(e, schema, ctx))
-            .collect::<Result<Vec<_>>>()?;
+        let mut operands = vec![self.plan_expr_inner(expr, schema, ctx)?];
+        for e in list {
+            operands.push(self.plan_expr_inner(e, schema, ctx)?);
+        }
+        let mut operands = widen_decimal_float(operands, schema);
+        let list = operands.split_off(1);
+        let expr = operands.pop().expect("the tested value");
         Ok(Expr::InList(InList::new(Box::new(expr), list, negated)))
     }
 
@@ -1000,6 +1034,10 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 args,
                 arg_names,
             )?;
+            let args = match common_type_arguments(&name) {
+                Some(from) => widen_decimal_float_from(args, from, schema),
+                None => args,
+            };
             let mut raw = RawScalarExpr { func, args };
             for planner in self.context.get_expr_planners() {
                 match planner.plan_scalar(raw, schema)? {
@@ -1486,6 +1524,45 @@ pub(crate) fn sort_expr(expr: Expr, item: &ast::OrderByExpr) -> SortExpr {
     let asc = item.asc.unwrap_or(true);
     let nulls_first = item.nulls_first.unwrap_or(asc);
     SortExpr::new(expr, asc, nulls_first)
+}
+
+type WhenThen = Vec<(Box<Expr>, Box<Expr>)>;
+
+/// Applies Spark's decimal and float widening to the two groups of a `CASE`
+/// that share a type: the operand with the `WHEN` values, and the results.
+fn widen_case(
+    operand: Option<Box<Expr>>,
+    when_then: WhenThen,
+    else_result: Option<Box<Expr>>,
+    schema: &DFSchema,
+) -> (Option<Box<Expr>>, WhenThen, Option<Box<Expr>>) {
+    let (whens, thens): (Vec<Expr>, Vec<Expr>) =
+        when_then.into_iter().map(|(w, t)| (*w, *t)).unzip();
+    let (operand, whens) = match operand {
+        Some(operand) => {
+            let mut values = vec![*operand];
+            values.extend(whens);
+            let mut values = widen_decimal_float(values, schema);
+            let whens = values.split_off(1);
+            (values.pop().map(Box::new), whens)
+        }
+        None => (None, whens),
+    };
+    let has_else = else_result.is_some();
+    let mut results = thens;
+    results.extend(else_result.map(|e| *e));
+    let mut results = widen_decimal_float(results, schema);
+    let else_result = if has_else {
+        results.pop().map(Box::new)
+    } else {
+        None
+    };
+    let when_then = whens
+        .into_iter()
+        .zip(results)
+        .map(|(w, t)| (Box::new(w), Box::new(t)))
+        .collect();
+    (operand, when_then, else_result)
 }
 
 fn binary(left: Expr, op: Operator, right: Expr) -> Expr {
