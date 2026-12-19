@@ -81,7 +81,7 @@ fn lines(table: &str) -> Vec<&str> {
 #[tokio::test]
 async fn literal_types() {
     assert_eq!(
-        types("SELECT 1, 2147483648, 1.5, 1e3, 1Y, 2S, 3L, 4.0F, 5.0D, 6.5BD, 'a', X'0A', NULL").await,
+        types("SELECT 1, 2147483648, 1.5, 1e3, 7Y, 2S, 3L, 4.0F, 5.0D, 6.5BD, 'a', X'0A', NULL").await,
         vec![
             DataType::Int32,
             DataType::Int64,
@@ -920,5 +920,55 @@ async fn map_of_two_arrays_has_one_entry() {
     assert_eq!(
         rows("SELECT cardinality(map(array(1, 2), array(3, 4))) AS n").await,
         ["n", "1"]
+    );
+}
+
+#[tokio::test]
+async fn recursive_ctes() {
+    let count = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
+                 SELECT n FROM r ORDER BY n";
+    assert_eq!(rows(count).await, ["n", "1", "2", "3"]);
+    let plain = "WITH RECURSIVE r AS (SELECT 1 AS n UNION SELECT 1) SELECT n FROM r";
+    assert_eq!(rows(plain).await, ["n", "1"]);
+    for (sql, expected) in [
+        (
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+            "requires UNION ALL",
+        ),
+        (
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3) SELECT n FROM r",
+            "cannot have",
+        ),
+        (
+            "WITH RECURSIVE r(n) AS (SELECT nope UNION ALL SELECT n + 1 FROM r) SELECT n FROM r",
+            "nope",
+        ),
+    ] {
+        let err = error(sql).await;
+        assert!(err.contains(expected), "{sql}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn doubled_quotes_are_quotes() {
+    assert_eq!(
+        rows(
+            "SELECT 'it''s' AS a, \"x\"\"y\" AS b, 'a' 'b' AS c, '''' AS d, 'a'\"b\" AS e"
+        )
+        .await,
+        ["a,b,c,d,e", "it's,x\"y,ab,',ab"]
+    );
+}
+
+#[tokio::test]
+async fn select_items_have_spark_names() {
+    let sql = "SELECT count(*), sum(a + 1), -sum(a), CAST(1 AS STRING), 'x' || 'y', \
+               1 != 2, NOT true, 2L, 3.0D, (1 IS NOT NULL), 'x' LIKE 'y', 1 NOT IN (1, 2), \
+               3 BETWEEN 1 AND 2, CASE WHEN true THEN 2 END FROM t";
+    assert_eq!(
+        rows(sql).await[0],
+        "count(1),sum((a + 1)),(- sum(a)),CAST(1 AS STRING),concat(x, y),\
+         (NOT (1 = 2)),(NOT true),2,3.0,(1 IS NOT NULL),x LIKE y,(NOT (1 IN (1, 2))),\
+         between(3, 1, 2),CASE WHEN true THEN 2 END"
     );
 }

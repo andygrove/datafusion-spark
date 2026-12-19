@@ -13,6 +13,8 @@
 
 use std::sync::Arc;
 
+use arrow::datatypes::{Field, Schema};
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, TableReference, not_impl_err, plan_err,
 };
@@ -75,10 +77,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
     ) -> Result<LogicalPlan> {
         let mut ctx = outer.clone();
         if let Some(with) = &query.with {
-            if with.recursive {
-                return not_impl_err!("WITH RECURSIVE is not supported");
-            }
             for cte in &with.ctes {
+                if with.recursive
+                    && let Some(plan) = self.plan_recursive_cte(cte, &ctx)?
+                {
+                    ctx.ctes.insert(normalize_name(&cte.name), Arc::new(plan));
+                    continue;
+                }
                 let plan = self.plan_query(&cte.query, &mut ctx.for_derived())?;
                 let plan = if cte.columns.is_empty() {
                     plan
@@ -122,6 +127,88 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 self.plan_pipe_operator(plan, operator, &mut ctx)
             })?;
         end_key_scope(project_visible(plan)?)
+    }
+
+    /// Plans a CTE of `WITH RECURSIVE`, if it refers to itself: the left side
+    /// of its `UNION ALL` gives the first rows, and the right side runs on the
+    /// rows of the step before until it gives none.
+    fn plan_recursive_cte(
+        &self,
+        cte: &ast::Cte,
+        outer: &PlannerContext,
+    ) -> Result<Option<LogicalPlan>> {
+        let SetExpr::SetOperation {
+            op: SetOperator::Union,
+            quantifier,
+            left,
+            right,
+        } = &cte.query.body
+        else {
+            return Ok(None);
+        };
+        let name = normalize_name(&cte.name);
+        let mut ctx = outer.for_derived();
+        // The anchor cannot see the CTE, so a reference in it is to a table.
+        let Ok(anchor) = self.plan_set_expr(left, &mut ctx) else {
+            return Ok(None);
+        };
+        let anchor = if cte.columns.is_empty() {
+            anchor
+        } else {
+            let alias = ast::TableAlias {
+                name: None,
+                columns: cte.columns.clone(),
+            };
+            self.apply_table_alias(anchor, Some(&alias))?
+        };
+        // A later step may have nulls where the first one has none.
+        let fields: Vec<Field> = anchor
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_nullable(true))
+            .collect();
+        let work_table = self
+            .context
+            .create_cte_work_table(&name, Arc::new(Schema::new(fields)))?;
+        let scan = LogicalPlanBuilder::scan(
+            TableReference::bare(name.as_str()),
+            Arc::clone(&work_table),
+            None,
+        )?
+        .build()?;
+        ctx.ctes.insert(name.clone(), Arc::new(scan));
+        let step = self.plan_set_expr(right, &mut ctx)?;
+        let mut refers_to_itself = false;
+        step.apply_with_subqueries(|plan| {
+            refers_to_itself |= matches!(
+                plan,
+                LogicalPlan::TableScan(scan) if Arc::ptr_eq(&scan.source, &work_table)
+            );
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !refers_to_itself {
+            return Ok(None);
+        }
+        if *quantifier != SetQuantifier::All {
+            return not_impl_err!("A recursive CTE requires UNION ALL");
+        }
+        let query = &cte.query;
+        if query.with.is_some()
+            || !query.order_by.is_empty()
+            || !query.distribute_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+            || !query.pipe_operators.is_empty()
+        {
+            return not_impl_err!(
+                "A recursive CTE cannot have WITH, ORDER BY, LIMIT or other clauses around its UNION ALL"
+            );
+        }
+        LogicalPlanBuilder::from(anchor)
+            .to_recursive_query(name, step, false)?
+            .build()
+            .map(Some)
     }
 
     pub(crate) fn plan_set_expr(
@@ -896,18 +983,143 @@ fn sort(plan: LogicalPlan, sorts: Vec<SortExpr>) -> Result<LogicalPlan> {
     LogicalPlanBuilder::from(plan).sort(sorts)?.build()
 }
 
-/// The name Spark gives an unaliased select-list expression, approximately:
-/// operators in parentheses, strings without quotes, the last part of a
-/// dotted name, and otherwise the expression as written.
+/// The name of `NOT (name)`, if `negated`.
+fn negate(negated: bool, name: String) -> String {
+    if negated {
+        format!("(NOT {name})")
+    } else {
+        name
+    }
+}
+
+/// The name Spark gives an unaliased select-list expression, approximately.
 fn column_name(expr: &ast::Expr) -> String {
+    use ast::{BinaryOp, CastKind, Expr, IsTest, UnaryOp};
     match expr {
-        ast::Expr::Binary { .. } => format!("({expr})"),
-        ast::Expr::Literal(Literal::String(s)) => s.clone(),
-        ast::Expr::CompoundIdentifier(parts) => {
+        Expr::Literal(literal) => match literal {
+            Literal::String(s) => s.clone(),
+            Literal::Number(digits, _) => digits.clone(),
+            Literal::Boolean(b) => b.to_string(),
+            _ => expr.to_string(),
+        },
+        Expr::Identifier(name) => name.value.clone(),
+        Expr::CompoundIdentifier(parts) => {
             parts.last().map_or_else(String::new, |p| p.value.clone())
         }
-        ast::Expr::Field { field, .. } => field.value.clone(),
-        ast::Expr::Nested(inner) => column_name(inner),
+        Expr::Field { expr, field } => format!("{}.{}", column_name(expr), field.value),
+        Expr::Subscript { expr, index } => {
+            format!("{}[{}]", column_name(expr), column_name(index))
+        }
+        Expr::Nested(inner) => column_name(inner),
+        Expr::Subquery(_) => "scalarsubquery()".to_string(),
+        Expr::Exists(_) => "exists()".to_string(),
+        Expr::Binary { left, op, right } => {
+            let (left, right) = (column_name(left), column_name(right));
+            match op {
+                BinaryOp::StringConcat => format!("concat({left}, {right})"),
+                BinaryOp::NotEq => format!("(NOT ({left} = {right}))"),
+                op => format!("({left} {} {right})", op.as_str()),
+            }
+        }
+        Expr::Unary { op, expr } => {
+            let name = column_name(expr);
+            match op {
+                UnaryOp::Minus
+                    if matches!(**expr, Expr::Literal(Literal::Number(..))) =>
+                {
+                    format!("-{name}")
+                }
+                UnaryOp::Minus => format!("(- {name})"),
+                UnaryOp::Plus => format!("(+ {name})"),
+                UnaryOp::Not => format!("(NOT {name})"),
+                UnaryOp::BitwiseNot => format!("~{name}"),
+            }
+        }
+        Expr::Is {
+            expr,
+            negated,
+            test: IsTest::Null,
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            format!("({} IS {not}NULL)", column_name(expr))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let list: Vec<_> = list.iter().map(column_name).collect();
+            negate(
+                *negated,
+                format!("({} IN ({}))", column_name(expr), list.join(", ")),
+            )
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => negate(
+            *negated,
+            format!(
+                "between({}, {}, {})",
+                column_name(expr),
+                column_name(low),
+                column_name(high)
+            ),
+        ),
+        Expr::Like {
+            expr,
+            negated,
+            case_insensitive: false,
+            pattern: ast::LikePattern::One(pattern),
+            escape: None,
+        } => negate(
+            *negated,
+            format!("{} LIKE {}", column_name(expr), column_name(pattern)),
+        ),
+        Expr::Case {
+            operand: None,
+            conditions,
+            else_result,
+        } => {
+            let mut name = "CASE".to_string();
+            for (when, then) in conditions {
+                name +=
+                    &format!(" WHEN {} THEN {}", column_name(when), column_name(then));
+            }
+            if let Some(result) = else_result {
+                name += &format!(" ELSE {}", column_name(result));
+            }
+            name + " END"
+        }
+        Expr::Cast {
+            kind,
+            expr,
+            data_type,
+        } => {
+            let function = match kind {
+                CastKind::TryCast => "TRY_CAST",
+                _ => "CAST",
+            };
+            format!("{function}({} AS {data_type})", column_name(expr))
+        }
+        Expr::Function(f) if f.over.is_none() && f.filter.is_none() => {
+            let name = f.name.to_string().to_lowercase();
+            let args: Vec<String> = f
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    ast::FunctionArg::Unnamed(e) => column_name(e),
+                    ast::FunctionArg::Wildcard(None) if name == "count" => {
+                        "1".to_string()
+                    }
+                    other => other.to_string(),
+                })
+                .collect();
+            let distinct = if f.distinct { "DISTINCT " } else { "" };
+            format!("{name}({distinct}{})", args.join(", "))
+        }
         _ => expr.to_string(),
     }
 }

@@ -34,10 +34,11 @@ name = "datafusion_spark_sql"
 arrow = { workspace = true }
 datafusion = { workspace = true, optional = true, default-features = false }
 datafusion-common = { workspace = true }
-datafusion-expr = { workspace = true }
+# `sql` gives `ExprPlanner::plan_binary_op` its operator type
+datafusion-expr = { workspace = true, features = ["sql"] }
 log = { workspace = true }
 
 [dev-dependencies]
 datafusion = { workspace = true, default-features = true }
-datafusion-spark = { path = "../spark", features = ["core"] }
+datafusion-spark = { path = "../spark", features = ["core", "sql"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
