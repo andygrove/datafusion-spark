@@ -52,6 +52,45 @@ const NILADIC_FUNCTIONS: &[(&str, &str)] = &[
     ("session_user", "current_user"),
 ];
 
+/// The type that Spark's function of this name casts to: `int(x)` is
+/// `CAST(x AS INT)`. Only these types have one.
+fn cast_function_type(name: &str) -> Option<ast::DataType> {
+    use ast::DataType::*;
+    Some(match name {
+        "boolean" => Boolean,
+        "tinyint" => TinyInt,
+        "smallint" => SmallInt,
+        "int" => Int,
+        "bigint" => BigInt,
+        "float" => Float,
+        "double" => Double,
+        "decimal" => Decimal {
+            precision: None,
+            scale: None,
+        },
+        "date" => Date,
+        "time" => Time(None),
+        "timestamp" => Timestamp,
+        "binary" => Binary,
+        "string" => String { collation: None },
+        _ => return None,
+    })
+}
+
+/// The argument and type of a call such as `int(x)`.
+pub(crate) fn as_cast(function: &ast::Function) -> Option<(&ast::Expr, ast::DataType)> {
+    let [name] = function.name.0.as_slice() else {
+        return None;
+    };
+    let data_type = cast_function_type(&name.value.to_lowercase())?;
+    match function.args.as_slice() {
+        [FunctionArg::Unnamed(arg)] if !matches!(arg, ast::Expr::Lambda { .. }) => {
+            Some((arg, data_type))
+        }
+        _ => None,
+    }
+}
+
 impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
     /// Plans an expression against `schema`.
     pub(crate) fn plan_expr(
@@ -421,9 +460,15 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 if let ast::Expr::Interval(interval) = expr {
                     return Ok(lit(negate_scalar(literal::interval(interval)?)?));
                 }
-                Ok(Expr::Negative(Box::new(
-                    self.plan_expr_inner(expr, schema, ctx)?,
-                )))
+                let arg = self.plan_expr_inner(expr, schema, ctx)?;
+                // Spark's function checks for overflow in ANSI mode.
+                if arg.get_type(schema).is_ok_and(|t| t.is_numeric())
+                    && let Some(negative) =
+                        self.call_function("negative", vec![arg.clone()])
+                {
+                    return Ok(negative);
+                }
+                Ok(Expr::Negative(Box::new(arg)))
             }
             UnaryOp::Plus => self.plan_expr_inner(expr, schema, ctx),
             UnaryOp::Not => Ok(Expr::Not(Box::new(
@@ -758,6 +803,12 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
     fn plan_subscript(&self, base: Expr, index: Expr, schema: &DFSchema) -> Result<Expr> {
         match base.get_type(schema)? {
             DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => {
+                let index_type = index.get_type(schema)?;
+                if !index_type.is_integer() && !index_type.is_null() {
+                    return plan_err!(
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The index of an array must be an integer, not {index_type}"
+                    );
+                }
                 // Spark indexes arrays from 0, DataFusion's array_element from 1.
                 let index = match index {
                     Expr::Literal(ScalarValue::Int32(Some(i)), _) => {
@@ -1028,6 +1079,34 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 null_treatment,
                 schema,
                 ctx,
+            );
+        }
+
+        if cast_function_type(&name).is_some() {
+            let Some((arg, data_type)) = as_cast(function) else {
+                return plan_err!(
+                    "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{name}` requires 1 parameters but the actual number is {}.",
+                    function.args.len()
+                );
+            };
+            if function.distinct
+                || function.filter.is_some()
+                || !function.within_group.is_empty()
+                || null_treatment.is_some()
+            {
+                return plan_err!(
+                    "DISTINCT, FILTER, WITHIN GROUP and IGNORE NULLS are not supported for {name}"
+                );
+            }
+            let arg = self.plan_expr_inner(arg, schema, ctx)?;
+            return Ok(cast(arg, self.convert_data_type(&data_type)?));
+        }
+
+        // datafusion-spark's `stack` is for `FROM`. Here it would return one
+        // array, where Spark returns rows.
+        if name == "stack" {
+            return not_impl_err!(
+                "Generators such as {name} are not supported in an expression"
             );
         }
 

@@ -55,7 +55,7 @@ pub(crate) fn widen_decimal_float(exprs: Vec<Expr>, schema: &DFSchema) -> Vec<Ex
         return exprs;
     };
     if !needs_widening(&types) {
-        return exprs;
+        return widen_array_items(exprs, &types);
     }
     exprs
         .into_iter()
@@ -66,6 +66,33 @@ pub(crate) fn widen_decimal_float(exprs: Vec<Expr>, schema: &DFSchema) -> Vec<Ex
             } else {
                 expr
             }
+        })
+        .collect()
+}
+
+/// The same for arrays: casts `ARRAY<DECIMAL>` to `ARRAY<DOUBLE>` if `exprs`
+/// are all arrays and mix the item types.
+fn widen_array_items(exprs: Vec<Expr>, types: &[DataType]) -> Vec<Expr> {
+    let mut items = vec![];
+    for t in types {
+        match t {
+            DataType::List(item) => items.push(item.data_type()),
+            DataType::Null => {}
+            _ => return exprs,
+        }
+    }
+    if !needs_widening(items) {
+        return exprs;
+    }
+    exprs
+        .into_iter()
+        .zip(types)
+        .map(|(expr, t)| match t {
+            DataType::List(item) if value_type(item.data_type()).is_decimal() => {
+                let item = item.as_ref().clone().with_data_type(DataType::Float64);
+                cast(expr, DataType::List(Arc::new(item)))
+            }
+            _ => expr,
         })
         .collect()
 }

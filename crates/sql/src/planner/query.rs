@@ -28,7 +28,7 @@ use datafusion_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Partitioning, SortExpr, lit,
 };
 
-use super::expr::sort_expr;
+use super::expr::{as_cast, sort_expr};
 use super::using::{end_key_scope, project_visible, visible_fields};
 use super::utils::{
     check_columns_satisfy_exprs, column_expr, output_column, rebase_expr,
@@ -1105,6 +1105,10 @@ fn column_name(expr: &ast::Expr) -> String {
             format!("{function}({} AS {data_type})", column_name(expr))
         }
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() => {
+            // `int(x)` is named after `x`.
+            if let Some((arg, _)) = as_cast(f) {
+                return column_name(arg);
+            }
             let name = f.name.to_string().to_lowercase();
             let args: Vec<String> = f
                 .args
