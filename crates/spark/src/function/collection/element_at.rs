@@ -11,20 +11,19 @@ use arrow::array::{
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{SortOptions, take};
 use arrow::datatypes::{ArrowNativeType, DataType, Field, FieldRef, Fields, Int32Type};
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use datafusion_macros::user_doc;
 
 use crate::EvalMode;
 use crate::function::float_normalize::normalize_array;
 use crate::function::nullability::{SparkNullability, spark_nullability};
-use crate::function::type_coercion::{
-    spark_sql_type, struct_field_types_match, tightest_common_type,
-};
+use crate::function::type_coercion::{spark_sql_type, tightest_common_arg_type};
 
 /// Spark's `ElementAt` is null-intolerant. Its `nullable` is `true` for a map, and for an array
 /// depends on ANSI mode and on the value of a literal index. ANSI mode is not known when the
@@ -44,7 +43,8 @@ const NULLABILITY: SparkNullability = SparkNullability::null_intolerant_always_n
         A key that is not in the map returns NULL in both modes. \
         For floating point keys, also inside arrays and structs, NaN is equal to NaN and -0.0 is equal to 0.0. \
         The map key and the key are cast to their tightest common type: numbers widen, and a date widens to a \
-        timestamp. Other combinations are an error, for example a string and a number, or two different decimals.",
+        timestamp. Other combinations are an error, for example a string and a number, or two different decimals. \
+        Struct keys whose field types differ are an error with ANSI mode off, and widen with ANSI mode on.",
     syntax_example = "element_at(array, index)\nelement_at(map, key)",
     sql_example = r#"```sql
 > SELECT element_at(array(1, 2, 3), 2);
@@ -66,6 +66,7 @@ b
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkElementAt {
     signature: Signature,
+    ansi_mode: bool,
 }
 
 impl Default for SparkElementAt {
@@ -78,6 +79,7 @@ impl SparkElementAt {
     pub fn new() -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
+            ansi_mode: false,
         }
     }
 }
@@ -97,9 +99,19 @@ impl ScalarUDFImpl for SparkElementAt {
 
     spark_nullability!(NULLABILITY, return_type);
 
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let ansi_mode = config.execution.enable_ansi_mode;
+        (ansi_mode != self.ansi_mode).then(|| {
+            ScalarUDF::from(Self {
+                ansi_mode,
+                ..Self::new()
+            })
+        })
+    }
+
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [container, key] = take_function_args(self.name(), arg_types)?;
-        coerce_container_and_key(container, key)
+        coerce_container_and_key(container, key, self.ansi_mode)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -138,6 +150,7 @@ NULL
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkTryElementAt {
     signature: Signature,
+    ansi_mode: bool,
 }
 
 impl Default for SparkTryElementAt {
@@ -150,6 +163,7 @@ impl SparkTryElementAt {
     pub fn new() -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
+            ansi_mode: false,
         }
     }
 }
@@ -169,9 +183,19 @@ impl ScalarUDFImpl for SparkTryElementAt {
 
     spark_nullability!(NULLABILITY, return_type);
 
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
+        let ansi_mode = config.execution.enable_ansi_mode;
+        (ansi_mode != self.ansi_mode).then(|| {
+            ScalarUDF::from(Self {
+                ansi_mode,
+                ..Self::new()
+            })
+        })
+    }
+
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let [container, key] = take_function_args(self.name(), arg_types)?;
-        coerce_container_and_key(container, key)
+        coerce_container_and_key(container, key, self.ansi_mode)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -207,6 +231,7 @@ fn element_type(arg_types: &[DataType]) -> Result<DataType> {
 fn coerce_container_and_key(
     container: &DataType,
     key: &DataType,
+    ansi_mode: bool,
 ) -> Result<Vec<DataType>> {
     let container = match container {
         DataType::List(field) | DataType::FixedSizeList(field, _) => {
@@ -216,8 +241,7 @@ fn coerce_container_and_key(
         DataType::Map(entries, sorted) => {
             let (key_field, value_field) = key_value_fields(entries)?;
             // `ElementAt` uses the non-ANSI `TypeCoercion.findTightestCommonType` in both modes.
-            let common = tightest_common_type(key_field.data_type(), key, false)
-                .filter(|_| struct_field_types_match(key_field.data_type(), key));
+            let common = tightest_common_arg_type(key_field.data_type(), key, ansi_mode);
             let Some(common) = common else {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES] Input to `element_at` should \
@@ -450,8 +474,6 @@ mod tests {
     use super::*;
     use arrow::array::{Int32Array, ListArray, StringArray, StructArray};
     use arrow::buffer::{NullBuffer, OffsetBuffer};
-    use datafusion_common::config::ConfigOptions;
-    use datafusion_expr::ScalarUDF;
 
     fn invoke(
         udf: impl ScalarUDFImpl + 'static,

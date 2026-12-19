@@ -266,5 +266,11 @@ SELECT element_at(map_from_arrays(array(1, 2), array('a', 'b')), 3), try_element
 ----
 NULL NULL
 
+# Struct keys whose field types differ widen with ANSI mode on
+query TT
+SELECT element_at(map_from_arrays(array(named_struct('a', CAST(1 AS INT))), array('x')), named_struct('a', CAST(1 AS BIGINT))), try_element_at(map_from_arrays(array(named_struct('a', CAST(1 AS INT))), array('x')), named_struct('a', CAST(1 AS BIGINT)));
+----
+x x
+
 statement ok
 set datafusion.execution.enable_ansi_mode = false;
