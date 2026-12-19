@@ -116,7 +116,7 @@ impl Parser<'_> {
         } else {
             ExplainMode::Simple
         };
-        let statement = self.parse_statement()?;
+        let statement = self.nested(Parser::parse_statement)?;
         Ok(Statement::Explain {
             mode,
             statement: Box::new(statement),

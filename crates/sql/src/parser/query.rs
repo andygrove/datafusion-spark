@@ -118,17 +118,6 @@ impl Parser<'_> {
     /// Parses query terms joined by set operators. `INTERSECT` binds more
     /// tightly than `UNION` and `EXCEPT`.
     pub fn parse_set_expr(&mut self, min_bp: u8) -> PResult<SetExpr> {
-        let mut operators = 0;
-        let result = self.parse_set_expr_chain(min_bp, &mut operators);
-        self.end_chain(operators);
-        result
-    }
-
-    fn parse_set_expr_chain(
-        &mut self,
-        min_bp: u8,
-        operators: &mut usize,
-    ) -> PResult<SetExpr> {
         let mut left = self.parse_query_primary()?;
         loop {
             let (op, bp) = if self.at_keyword("UNION") {
@@ -144,10 +133,9 @@ impl Parser<'_> {
                 break;
             }
             self.advance();
-            *operators += 1;
-            self.extend_chain()?;
             let quantifier = self.parse_set_quantifier();
             let right = self.parse_set_expr(bp)?;
+            self.built(self.height + 1)?;
             left = SetExpr::SetOperation {
                 op,
                 quantifier,
@@ -522,13 +510,14 @@ impl Parser<'_> {
                 None => p.parse_core_table_factor()?,
             };
             loop {
-                if p.at_keyword("PIVOT") && p.peek_nth(1).is_op("(") {
-                    factor = TableFactor::Pivot(Box::new(p.parse_pivot(factor)?));
+                factor = if p.at_keyword("PIVOT") && p.peek_nth(1).is_op("(") {
+                    TableFactor::Pivot(Box::new(p.parse_pivot(factor)?))
                 } else if p.at_keyword("UNPIVOT") {
-                    factor = TableFactor::Unpivot(Box::new(p.parse_unpivot(factor)?));
+                    TableFactor::Unpivot(Box::new(p.parse_unpivot(factor)?))
                 } else {
                     return Ok(factor);
-                }
+                };
+                p.built(p.height + 1)?;
             }
         })
     }

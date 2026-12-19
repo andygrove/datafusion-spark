@@ -242,12 +242,14 @@ pub struct Parser<'a> {
     pos: usize,
     depth: usize,
     max_depth: usize,
-    /// Operators in the chains enclosing the current position.
-    chain: usize,
+    /// The height of the tallest tree built so far at the current nesting
+    /// level. See [`Parser::nested`].
+    pub(crate) height: usize,
     max_tree_height: usize,
     extensions: Vec<Arc<dyn ParserExtension>>,
-    /// The number of `?` parameters seen so far.
-    positional_parameters: usize,
+    /// The positions of the tokens read as `?` parameters, so that
+    /// rewinding also takes back their numbers.
+    positional_parameters: Vec<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -265,10 +267,10 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             max_depth: DEFAULT_MAX_DEPTH,
-            chain: 0,
+            height: 0,
             max_tree_height: DEFAULT_MAX_TREE_HEIGHT,
             extensions: extensions.to_vec(),
-            positional_parameters: 0,
+            positional_parameters: vec![],
         })
     }
 
@@ -287,18 +289,13 @@ impl<'a> Parser<'a> {
         self
     }
 
-    /// Records one more operator in a chain, failing if the tree would be
-    /// too tall. Undo with [`Parser::end_chain`].
-    pub(crate) fn extend_chain(&mut self) -> PResult<()> {
-        self.chain += 1;
-        if self.chain + self.depth > self.max_tree_height {
+    /// Records a tree of `height`, failing if that is too tall.
+    pub(crate) fn built(&mut self, height: usize) -> PResult<()> {
+        if height > self.max_tree_height {
             return Err(self.error("SQL is nested too deeply"));
         }
+        self.height = self.height.max(height);
         Ok(())
-    }
-
-    pub(crate) fn end_chain(&mut self, operators: usize) {
-        self.chain -= operators;
     }
 
     /// The SQL text being parsed.
@@ -340,7 +337,7 @@ impl<'a> Parser<'a> {
             if let Some(result) = hook(extension.as_ref(), self)? {
                 return Ok(Some(result));
             }
-            self.pos = start;
+            self.rewind(start);
         }
         Ok(None)
     }
@@ -375,6 +372,13 @@ impl<'a> Parser<'a> {
     /// Moves back to a position from [`Parser::position`].
     pub fn rewind(&mut self, position: usize) {
         self.pos = position;
+        while self
+            .positional_parameters
+            .last()
+            .is_some_and(|parameter| *parameter >= position)
+        {
+            self.positional_parameters.pop();
+        }
     }
 
     /// The end of the most recently consumed token.
@@ -495,6 +499,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Runs `rule` one nesting level deeper, failing if that is too deep.
+    ///
+    /// This also measures the tree that `rule` builds, as one level on top
+    /// of the tallest tree parsed inside it.
     pub fn nested<T>(
         &mut self,
         rule: impl FnOnce(&mut Self) -> PResult<T>,
@@ -503,9 +510,13 @@ impl<'a> Parser<'a> {
             return Err(self.error("SQL is nested too deeply"));
         }
         self.depth += 1;
+        let siblings = std::mem::take(&mut self.height);
         let result = rule(self);
+        let height = std::mem::replace(&mut self.height, siblings);
         self.depth -= 1;
-        result
+        let result = result?;
+        self.built(height + 1)?;
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------
@@ -601,10 +612,11 @@ impl<'a> Parser<'a> {
         Err(self.expected("an integer"))
     }
 
+    /// Reads the current token as a `?` parameter and returns its index.
     pub(crate) fn next_positional_parameter(&mut self) -> usize {
-        let index = self.positional_parameters;
-        self.positional_parameters += 1;
-        index
+        self.positional_parameters.push(self.pos);
+        self.advance();
+        self.positional_parameters.len() - 1
     }
 }
 

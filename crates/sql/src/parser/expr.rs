@@ -65,27 +65,22 @@ impl Parser<'_> {
     /// tightly than `min_bp`.
     pub fn parse_expr_bp(&mut self, min_bp: u8) -> PResult<Expr> {
         self.nested(|p| {
-            let mut left = p.parse_prefix()?;
-            let mut operators = 0;
-            let result = loop {
-                let Some((bp, infix)) = p.infix_rule() else {
-                    break Ok(left);
-                };
-                if bp <= min_bp {
-                    break Ok(left);
-                }
-                operators += 1;
-                if let Err(e) = p.extend_chain() {
-                    break Err(e);
-                }
-                left = match p.parse_infix(infix, left, bp) {
-                    Ok(expr) => expr,
-                    Err(e) => break Err(e),
-                };
-            };
-            p.end_chain(operators);
-            result
+            let left = p.parse_prefix()?;
+            p.parse_operators(left, min_bp)
         })
+    }
+
+    /// Parses the operators that follow `left`, the expression just parsed,
+    /// and bind more tightly than `min_bp`.
+    fn parse_operators(&mut self, mut left: Expr, min_bp: u8) -> PResult<Expr> {
+        while let Some((bp, infix)) = self.infix_rule() {
+            if bp <= min_bp {
+                break;
+            }
+            left = self.parse_infix(infix, left, bp)?;
+            self.built(self.height + 1)?;
+        }
+        Ok(left)
     }
 
     fn infix_rule(&self) -> Option<(u8, Infix)> {
@@ -433,7 +428,6 @@ impl Parser<'_> {
                 )))
             }
             TokenKind::Placeholder => {
-                self.advance();
                 let index = self.next_positional_parameter();
                 Ok(Expr::Parameter(Parameter::Positional(index)))
             }
@@ -569,70 +563,10 @@ impl Parser<'_> {
                 }
                 self.rewind(start);
             }
-            "TRIM" if next.is_op("(") => {
-                if let Some(expr) = self.parse_trim()? {
-                    return Ok(expr);
-                }
-            }
-            "SUBSTRING" | "SUBSTR" if next.is_op("(") => {
-                let start = self.position();
-                self.advance();
-                self.advance();
-                let expr = self.parse_expr()?;
-                if self.eat_keyword("FROM") {
-                    let from = self.parse_expr()?;
-                    let len = if self.eat_keyword("FOR") {
-                        Some(Box::new(self.parse_expr()?))
-                    } else {
-                        None
-                    };
-                    self.expect_op(")")?;
-                    return Ok(Expr::Substring {
-                        expr: Box::new(expr),
-                        start: Box::new(from),
-                        len,
-                    });
-                }
-                self.rewind(start);
-            }
-            "POSITION" if next.is_op("(") => {
-                let start = self.position();
-                self.advance();
-                self.advance();
-                let needle = self.parse_expr_bp(prec::PREDICATE)?;
-                if self.eat_keyword("IN") {
-                    let haystack = self.parse_expr()?;
-                    self.expect_op(")")?;
-                    return Ok(Expr::Position {
-                        needle: Box::new(needle),
-                        haystack: Box::new(haystack),
-                    });
-                }
-                self.rewind(start);
-            }
-            "OVERLAY" if next.is_op("(") => {
-                let start = self.position();
-                self.advance();
-                self.advance();
-                let expr = self.parse_expr()?;
-                if self.eat_keyword("PLACING") {
-                    let replace = self.parse_expr()?;
-                    self.expect_keyword("FROM")?;
-                    let from = self.parse_expr()?;
-                    let len = if self.eat_keyword("FOR") {
-                        Some(Box::new(self.parse_expr()?))
-                    } else {
-                        None
-                    };
-                    self.expect_op(")")?;
-                    return Ok(Expr::Overlay {
-                        expr: Box::new(expr),
-                        replace: Box::new(replace),
-                        start: Box::new(from),
-                        len,
-                    });
-                }
-                self.rewind(start);
+            "TRIM" | "SUBSTRING" | "SUBSTR" | "POSITION" | "OVERLAY"
+                if next.is_op("(") =>
+            {
+                return self.parse_special_call(&word);
             }
             _ => {}
         }
@@ -642,46 +576,124 @@ impl Parser<'_> {
         self.parse_name_expr()
     }
 
-    /// Parses `TRIM(...)` with `BOTH`, `LEADING`, `TRAILING` or `FROM`.
-    /// Returns `None`, consuming nothing, for an ordinary call like
-    /// `trim(s)`.
-    fn parse_trim(&mut self) -> PResult<Option<Expr>> {
-        let start = self.position();
-        self.advance();
-        self.advance();
-        let side = if self.eat_keyword("BOTH") {
-            Some(TrimSide::Both)
-        } else if self.eat_keyword("LEADING") {
-            Some(TrimSide::Leading)
-        } else if self.eat_keyword("TRAILING") {
-            Some(TrimSide::Trailing)
+    /// Parses a call to a function that also has a keyword syntax, such as
+    /// `trim(BOTH 'x' FROM s)` or `position('a' IN s)`.
+    ///
+    /// The syntax is only known after the first argument. An ordinary call
+    /// keeps that argument: parsing it again would double the work at each
+    /// level of nested calls.
+    fn parse_special_call(&mut self, function: &str) -> PResult<Expr> {
+        let name = ObjectName(vec![self.parse_ident()?]);
+        if self.peek_nth(1).is_op(")")
+            || self.peek_nth(1).is_word("DISTINCT")
+            || self.peek_nth(1).is_word("ALL")
+        {
+            return self.parse_function_call(name);
+        }
+        self.expect_op("(")?;
+
+        if function == "TRIM" {
+            let side = if self.eat_keyword("BOTH") {
+                Some(TrimSide::Both)
+            } else if self.eat_keyword("LEADING") {
+                Some(TrimSide::Leading)
+            } else if self.eat_keyword("TRAILING") {
+                Some(TrimSide::Trailing)
+            } else {
+                None
+            };
+            if side.is_some() {
+                let chars = if self.at_keyword("FROM") {
+                    None
+                } else {
+                    Some(Box::new(self.parse_expr()?))
+                };
+                return self.parse_trim_from(side, chars);
+            }
+        }
+
+        let first = if function == "POSITION" {
+            // `IN` is part of the syntax, not a predicate.
+            let start = self.position();
+            if self.at_op("*")
+                || self.peek_nth(1).is_op("=>")
+                || self.parse_qualified_wildcard()?.is_some()
+            {
+                self.rewind(start);
+                self.parse_function_arg()?
+            } else {
+                let needle = self.parse_expr_bp(prec::PREDICATE)?;
+                if self.eat_keyword("IN") {
+                    let haystack = self.parse_expr()?;
+                    self.expect_op(")")?;
+                    return Ok(Expr::Position {
+                        needle: Box::new(needle),
+                        haystack: Box::new(haystack),
+                    });
+                }
+                FunctionArg::Unnamed(self.parse_operators(needle, 0)?)
+            }
         } else {
-            None
+            self.parse_function_arg()?
         };
-        if side.is_some() && self.eat_keyword("FROM") {
-            let expr = self.parse_expr()?;
-            self.expect_op(")")?;
-            return Ok(Some(Expr::Trim {
-                side,
-                chars: None,
-                expr: Box::new(expr),
-            }));
+        let first = match first {
+            FunctionArg::Unnamed(expr) => expr,
+            other => return self.parse_call_after_first(name, other),
+        };
+        match function {
+            "TRIM" if self.at_keyword("FROM") => {
+                self.parse_trim_from(None, Some(Box::new(first)))
+            }
+            "SUBSTRING" | "SUBSTR" if self.eat_keyword("FROM") => {
+                let start = self.parse_expr()?;
+                let len = self.parse_for_length()?;
+                self.expect_op(")")?;
+                Ok(Expr::Substring {
+                    expr: Box::new(first),
+                    start: Box::new(start),
+                    len,
+                })
+            }
+            "OVERLAY" if self.eat_keyword("PLACING") => {
+                let replace = self.parse_expr()?;
+                self.expect_keyword("FROM")?;
+                let start = self.parse_expr()?;
+                let len = self.parse_for_length()?;
+                self.expect_op(")")?;
+                Ok(Expr::Overlay {
+                    expr: Box::new(first),
+                    replace: Box::new(replace),
+                    start: Box::new(start),
+                    len,
+                })
+            }
+            _ => self.parse_call_after_first(name, FunctionArg::Unnamed(first)),
         }
-        let first = self.parse_expr()?;
-        if self.eat_keyword("FROM") {
-            let expr = self.parse_expr()?;
-            self.expect_op(")")?;
-            return Ok(Some(Expr::Trim {
-                side,
-                chars: Some(Box::new(first)),
-                expr: Box::new(expr),
-            }));
+    }
+
+    /// Parses `FROM expr)`, the end of `TRIM`.
+    fn parse_trim_from(
+        &mut self,
+        side: Option<TrimSide>,
+        chars: Option<Box<Expr>>,
+    ) -> PResult<Expr> {
+        self.expect_keyword("FROM")?;
+        let expr = self.parse_expr()?;
+        self.expect_op(")")?;
+        Ok(Expr::Trim {
+            side,
+            chars,
+            expr: Box::new(expr),
+        })
+    }
+
+    /// Parses `[FOR length]`.
+    fn parse_for_length(&mut self) -> PResult<Option<Box<Expr>>> {
+        if self.eat_keyword("FOR") {
+            Ok(Some(Box::new(self.parse_expr()?)))
+        } else {
+            Ok(None)
         }
-        if side.is_some() {
-            return Err(self.expected("FROM"));
-        }
-        self.rewind(start);
-        Ok(None)
     }
 
     /// Parses a name, a dotted name, or a function call.
@@ -716,12 +728,39 @@ impl Parser<'_> {
             }
             false
         };
-        let mut args = vec![];
-        let mut ignore_nulls = None;
-        if !self.at_op(")") {
-            args = self.parse_comma_separated(Parser::parse_function_arg)?;
-            ignore_nulls = self.parse_null_treatment();
+        let args = if self.at_op(")") {
+            vec![]
+        } else {
+            self.parse_comma_separated(Parser::parse_function_arg)?
+        };
+        self.parse_call_after_args(name, distinct, args)
+    }
+
+    /// Parses the rest of a call to `name` whose first argument is parsed.
+    fn parse_call_after_first(
+        &mut self,
+        name: ObjectName,
+        first: FunctionArg,
+    ) -> PResult<Expr> {
+        let mut args = vec![first];
+        while self.eat_op(",") {
+            args.push(self.parse_function_arg()?);
         }
+        self.parse_call_after_args(name, false, args)
+    }
+
+    /// Parses the rest of a call to `name`, after its arguments.
+    fn parse_call_after_args(
+        &mut self,
+        name: ObjectName,
+        distinct: bool,
+        args: Vec<FunctionArg>,
+    ) -> PResult<Expr> {
+        let mut ignore_nulls = if args.is_empty() {
+            None
+        } else {
+            self.parse_null_treatment()
+        };
         self.expect_op(")")?;
 
         let within_group = if self.eat_keywords(&["WITHIN", "GROUP"]) {

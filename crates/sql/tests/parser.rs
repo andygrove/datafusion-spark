@@ -5,8 +5,15 @@
 //! Parser tests. Each statement is parsed, printed and parsed again: the two
 //! trees must be equal, and printing must be stable.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use datafusion_spark_sql::ast::*;
-use datafusion_spark_sql::parser::{parse_expr, parse_sql, parse_statement};
+use datafusion_spark_sql::lexer::TokenKind;
+use datafusion_spark_sql::parser::{
+    PResult, Parser, ParserExtension, parse_expr, parse_sql, parse_sql_with,
+    parse_statement,
+};
 
 /// Parses `sql`, checks that it round-trips, and returns the printed form.
 fn roundtrip(sql: &str) -> String {
@@ -387,7 +394,94 @@ fn long_operator_chains_are_limited() {
     let sql = format!("SELECT 1{}", " + 1".repeat(200_000));
     let err = parse_sql(&sql).unwrap_err();
     assert!(err.message.contains("nested too deeply"), "{err}");
+    // Parentheses do not reset the count.
+    let half = " + 1".repeat(700);
+    let union = " UNION ALL SELECT 1".repeat(700);
+    for sql in [
+        format!("SELECT 1{half}{half}"),
+        format!("SELECT (1{half}){half}"),
+        format!("SELECT 1 + (1{half}){half}"),
+        format!("SELECT abs(1{half}){half}"),
+        format!("SELECT (SELECT 1{half}){half}"),
+        format!("SELECT position(1{half}, 'a'){half}"),
+        format!("(SELECT 1{union}){union}"),
+        format!(
+            "SELECT * FROM t{}",
+            " PIVOT (sum(a) FOR b IN (1))".repeat(1_400)
+        ),
+    ] {
+        let err = parse_sql(&sql).unwrap_err();
+        assert!(err.message.contains("nested too deeply"), "{err}");
+    }
+    // Chains side by side do not add up.
+    parse_sql(&format!("SELECT (1{half}), (1{half}), f(1{half}, 1{half})")).unwrap();
     let sql = format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(5_000));
     let err = parse_sql(&sql).unwrap_err();
     assert!(err.message.contains("nested too deeply"), "{err}");
+}
+
+#[test]
+fn nested_explains_are_limited() {
+    same("EXPLAIN EXPLAIN SELECT 1");
+    let err = parse_sql(&format!("{}SELECT 1", "EXPLAIN ".repeat(300))).unwrap_err();
+    assert!(err.message.contains("nested too deeply"), "{err}");
+}
+
+#[test]
+fn calls_with_special_syntax_parse_arguments_once() {
+    /// Counts the `?` parameters that the parser visits.
+    #[derive(Debug, Default)]
+    struct Visits(AtomicUsize);
+
+    impl ParserExtension for Visits {
+        fn parse_prefix(&self, p: &mut Parser<'_>) -> PResult<Option<Expr>> {
+            if p.peek().kind == TokenKind::Placeholder {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(None)
+        }
+    }
+
+    for (open, close) in [
+        ("trim(", ")"),
+        ("substring(", ", 1, 3)"),
+        ("position(", ", 'a')"),
+        ("overlay(", ", 'a', 1)"),
+    ] {
+        let sql = format!("SELECT {}?{}, ?", open.repeat(16), close.repeat(16));
+        let visits = Arc::new(Visits::default());
+        let extensions: Vec<Arc<dyn ParserExtension>> =
+            vec![Arc::clone(&visits) as Arc<dyn ParserExtension>];
+        let statements = parse_sql_with(&sql, &extensions).unwrap();
+        assert_eq!(visits.0.load(Ordering::Relaxed), 2, "{open}");
+        let tree = format!("{statements:?}");
+        assert!(tree.contains("Positional(0)"), "{open}");
+        assert!(tree.contains("Positional(1)"), "{open}");
+        assert!(!tree.contains("Positional(2)"), "{open}");
+    }
+
+    // A grouping expression that starts with a parenthesis is read twice.
+    let tree = format!(
+        "{:?}",
+        parse_sql("SELECT 1 FROM t GROUP BY GROUPING SETS ((? + 1) * 2), a = ?").unwrap()
+    );
+    assert!(tree.contains("Positional(1)") && !tree.contains("Positional(2)"));
+
+    for sql in [
+        "SELECT trim(s)",
+        "SELECT trim(s, 'x')",
+        "SELECT trim(BOTH 'x' FROM s)",
+        "SELECT trim('x' FROM s)",
+        "SELECT trim(str => s)",
+        "SELECT trim(DISTINCT s)",
+        "SELECT substring(s FROM 1 FOR 2)",
+        "SELECT substr(s, 1) OVER (ORDER BY a)",
+        "SELECT position('a' IN s)",
+        "SELECT position(a AND b, s)",
+        "SELECT position(a = b OR NOT c, s)",
+        "SELECT overlay(s PLACING 'x' FROM 1)",
+        "SELECT overlay(s, 'x', 1)",
+    ] {
+        roundtrip(sql);
+    }
 }
