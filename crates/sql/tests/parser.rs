@@ -47,7 +47,8 @@ fn literals() {
     canonical(r#"SELECT "hello" 'world'"#, "SELECT 'helloworld'");
     canonical(r"SELECT 'S\'par\'k'", r"SELECT 'S\'par\'k'");
     canonical(r"SELECT r'\n'", r"SELECT '\\n'");
-    canonical("SELECT 'it''s'", "SELECT 'its'");
+    canonical("SELECT 'it''s'", r"SELECT 'it\'s'");
+    canonical("SELECT r'a''b'", "SELECT 'ab'");
     same("SELECT DATE '2020-01-01', TIMESTAMP '2020-01-01 00:00:00'");
     same(
         "SELECT TIMESTAMP_NTZ '2020-01-01 00:00:00', TIMESTAMP_LTZ '2022-01-01 00:00:00'",

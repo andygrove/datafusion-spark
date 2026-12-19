@@ -595,6 +595,15 @@ impl<'a> Parser<'a> {
         }
         let mut value = lexer::string_value(self.advance().text);
         while self.peek().kind == TokenKind::String {
+            // `'it''s'` is one string with a quote in it, unless it is raw.
+            // With a space between them, `'a' 'b'` is two strings.
+            let quote = self.tokens[self.pos - 1].text.chars().next();
+            if self.peek().span.start == self.prev_end()
+                && let Some(quote @ ('\'' | '"')) = quote
+                && self.peek().text.starts_with(quote)
+            {
+                value.push(quote);
+            }
             value.push_str(&lexer::string_value(self.advance().text));
         }
         Ok(value)
