@@ -195,8 +195,27 @@ SELECT element_at(map_from_arrays(array(CAST(16777217 AS INT)), array('x')), CAS
 x
 
 ###
+### Arrow encodings
+###
+
+query II
+SELECT element_at(arrow_cast(array(1, 2, 3), 'LargeList(Int64)'), -1), element_at(arrow_cast(array(1, 2, 3), 'FixedSizeList(3, Int64)'), 2);
+----
+3 2
+
+query TTT
+SELECT element_at(map_from_arrays(array('a', 'b'), array('x', 'y')), arrow_cast('b', 'Utf8View')), element_at(map_from_arrays(array(arrow_cast('a', 'Utf8View')), array('x')), 'a'), element_at(map_from_arrays(array('a', 'b'), array('x', 'y')), arrow_cast('b', 'Dictionary(Int32, Utf8)'));
+----
+y x y
+
+###
 ### Argument types
 ###
+
+# A BIGINT index is accepted, but one that does not fit an INT is an error. Spark rejects
+# every BIGINT index.
+query error
+SELECT element_at(array(1, 2, 3), 3000000000);
 
 query error \[DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE\] The first parameter of `element_at` requires the \("ARRAY" or "MAP"\) type, however it has the type "STRING"
 SELECT element_at('abc', 1);

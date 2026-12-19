@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, GenericListArray, MapArray, OffsetSizeTrait, Scalar,
-    UInt64Array, make_comparator, new_null_array,
+    Array, ArrayRef, AsArray, MapArray, OffsetSizeTrait, Scalar, UInt64Array,
+    UInt64Builder, make_comparator, new_null_array,
 };
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{SortOptions, take};
@@ -21,6 +21,7 @@ use datafusion_expr::{
 use datafusion_macros::user_doc;
 
 use crate::EvalMode;
+use crate::function::error_utils::INVALID_INDEX_OF_ZERO_ERROR;
 use crate::function::float_normalize::normalize_array;
 use crate::function::nullability::{SparkNullability, spark_nullability};
 use crate::function::type_coercion::{spark_sql_type, tightest_common_arg_type};
@@ -239,28 +240,7 @@ fn coerce_container_and_key(
         }
         DataType::LargeList(_) => container.clone(),
         DataType::Map(entries, sorted) => {
-            let (key_field, value_field) = key_value_fields(entries)?;
-            // `ElementAt` uses the non-ANSI `TypeCoercion.findTightestCommonType` in both modes.
-            let common = tightest_common_arg_type(key_field.data_type(), key, ansi_mode);
-            let Some(common) = common else {
-                return plan_err!(
-                    "[DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES] Input to `element_at` should \
-                     have been \"MAP\" followed by a value with same key type, but it's \
-                     [\"{}\", \"{}\"]. SQLSTATE: 42K09",
-                    spark_sql_type(container),
-                    spark_sql_type(key)
-                );
-            };
-            let key_field = key_field.as_ref().clone().with_data_type(common.clone());
-            let entries =
-                entries
-                    .as_ref()
-                    .clone()
-                    .with_data_type(DataType::Struct(Fields::from(vec![
-                        Arc::new(key_field),
-                        Arc::clone(value_field),
-                    ])));
-            return Ok(vec![DataType::Map(Arc::new(entries), *sorted), common]);
+            return coerce_map_and_key(container, entries, *sorted, key, ansi_mode);
         }
         other => {
             return plan_err!(
@@ -282,6 +262,32 @@ fn coerce_container_and_key(
         );
     }
     Ok(vec![container, DataType::Int32])
+}
+
+/// Widens the map key and the lookup key to their tightest common type.
+fn coerce_map_and_key(
+    map: &DataType,
+    entries: &Field,
+    sorted: bool,
+    key: &DataType,
+    ansi_mode: bool,
+) -> Result<Vec<DataType>> {
+    let (key_field, value_field) = key_value_fields(entries)?;
+    // `ElementAt` uses the non-ANSI `TypeCoercion.findTightestCommonType` in both modes.
+    let common = tightest_common_arg_type(key_field.data_type(), key, ansi_mode);
+    let Some(common) = common else {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES] Input to `element_at` should \
+             have been \"MAP\" followed by a value with same key type, but it's \
+             [\"{}\", \"{}\"]. SQLSTATE: 42K09",
+            spark_sql_type(map),
+            spark_sql_type(key)
+        );
+    };
+    let key_field = key_field.as_ref().clone().with_data_type(common.clone());
+    let fields = Fields::from(vec![Arc::new(key_field), Arc::clone(value_field)]);
+    let entries = entries.clone().with_data_type(DataType::Struct(fields));
+    Ok(vec![DataType::Map(Arc::new(entries), sorted), common])
 }
 
 /// An argument that is either one value per row, or a single value for every row. A literal
@@ -318,17 +324,11 @@ fn element_at(args: &ScalarFunctionArgs, eval_mode: EvalMode) -> Result<Columnar
     let num_rows = if all_scalar { 1 } else { args.number_rows };
 
     let result = match container.array.data_type() {
-        DataType::List(_) => {
-            let list = container.array.as_list::<i32>();
-            array_element(list, &container, &key, num_rows, eval_mode)?
-        }
+        DataType::List(_) => array_element::<i32>(&container, &key, num_rows, eval_mode)?,
         DataType::LargeList(_) => {
-            let list = container.array.as_list::<i64>();
-            array_element(list, &container, &key, num_rows, eval_mode)?
+            array_element::<i64>(&container, &key, num_rows, eval_mode)?
         }
-        DataType::Map(_, _) => {
-            map_value(container.array.as_map(), &container, &key, num_rows)?
-        }
+        DataType::Map(_, _) => map_value(&container, &key, num_rows)?,
         other => {
             return internal_err!("element_at expects an array or a map, got {other}");
         }
@@ -344,7 +344,6 @@ fn element_at(args: &ScalarFunctionArgs, eval_mode: EvalMode) -> Result<Columnar
 }
 
 fn array_element<O: OffsetSizeTrait>(
-    list: &GenericListArray<O>,
     container: &Argument,
     index: &Argument,
     num_rows: usize,
@@ -356,20 +355,22 @@ fn array_element<O: OffsetSizeTrait>(
             index.array.data_type()
         );
     };
+    let list = container.array.as_list::<O>();
     let offsets = list.value_offsets();
-    let indices = (0..num_rows)
-        .map(|row| {
-            let (list_row, index_row) = (container.index(row), index.index(row));
-            // A NULL array or index gives NULL before the index is checked.
-            if list.is_null(list_row) || indexes.is_null(index_row) {
-                return Ok(None);
-            }
-            let start = offsets[list_row].as_usize();
-            let len = offsets[list_row + 1].as_usize() - start;
-            let position = resolve_index(indexes.value(index_row), len, eval_mode)?;
-            Ok(position.map(|position| (start + position) as u64))
-        })
-        .collect::<Result<UInt64Array>>()?;
+    let mut indices = UInt64Builder::with_capacity(num_rows);
+    for row in 0..num_rows {
+        let (list_row, index_row) = (container.index(row), index.index(row));
+        // A NULL array or index gives NULL before the index is checked.
+        if list.is_null(list_row) || indexes.is_null(index_row) {
+            indices.append_null();
+            continue;
+        }
+        let start = offsets[list_row].as_usize();
+        let len = offsets[list_row + 1].as_usize() - start;
+        let position = resolve_index(indexes.value(index_row), len, eval_mode)?;
+        indices.append_option(position.map(|position| (start + position) as u64));
+    }
+    let indices = indices.finish();
     Ok(take(list.values(), &indices, None)?)
 }
 
@@ -377,9 +378,7 @@ fn array_element<O: OffsetSizeTrait>(
 /// either end of the array and `eval_mode` is not ANSI.
 fn resolve_index(index: i32, len: usize, eval_mode: EvalMode) -> Result<Option<usize>> {
     if index == 0 {
-        return exec_err!(
-            "[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1). SQLSTATE: 22003"
-        );
+        return exec_err!("{INVALID_INDEX_OF_ZERO_ERROR}");
     }
     // Spark computes `Math.abs(index)`, which overflows for the smallest INT and makes it fail
     // with a Java `ArrayIndexOutOfBoundsException`. Here that index is out of bounds like any
@@ -400,12 +399,8 @@ fn resolve_index(index: i32, len: usize, eval_mode: EvalMode) -> Result<Option<u
     }))
 }
 
-fn map_value(
-    map: &MapArray,
-    container: &Argument,
-    key: &Argument,
-    num_rows: usize,
-) -> Result<ArrayRef> {
+fn map_value(container: &Argument, key: &Argument, num_rows: usize) -> Result<ArrayRef> {
+    let map = container.array.as_map();
     let offsets = map.value_offsets();
     // Only the entries that this (possibly sliced) map refers to are compared.
     let base = offsets[0].as_usize();
@@ -427,30 +422,33 @@ fn map_value(
     let map_keys = normalize_array(&map.keys().slice(base, len))?;
     let lookup = normalize_array(&key.array)?;
 
-    let indices: UInt64Array = if key.is_scalar && !map_keys.data_type().is_nested() {
+    let indices = if key.is_scalar && !map_keys.data_type().is_nested() {
         // The common case of a literal key is one vectorized comparison.
-        let matches = eq(&map_keys, &Scalar::new(Arc::clone(&lookup)))?;
-        find_entries(map, container, key, num_rows, base, |entry, _| {
-            matches.is_valid(entry) && matches.value(entry)
+        let (matches, nulls) = eq(&map_keys, &Scalar::new(lookup))?.into_parts();
+        let matches = match nulls {
+            Some(nulls) => &matches & nulls.inner(),
+            None => matches,
+        };
+        find_entries(map, container, key, num_rows, |entry, _| {
+            matches.value(entry - base)
         })
     } else {
         // The comparator treats NULLs nested inside the keys as equal, as Spark does.
         let cmp = make_comparator(&map_keys, &lookup, SortOptions::default())?;
-        find_entries(map, container, key, num_rows, base, |entry, key_row| {
-            cmp(entry, key_row).is_eq()
+        find_entries(map, container, key, num_rows, |entry, key_row| {
+            cmp(entry - base, key_row).is_eq()
         })
     };
     Ok(take(map.values(), &indices, None)?)
 }
 
-/// For each row, the index in the map's values of the first entry whose key matches.
-/// `matches` takes an entry index relative to `base` and the index of the key.
+/// For each row, the index in the map's entries of the first one whose key matches.
+/// `matches` takes the index of an entry and the index of the lookup key.
 fn find_entries(
     map: &MapArray,
     container: &Argument,
     key: &Argument,
     num_rows: usize,
-    base: usize,
     matches: impl Fn(usize, usize) -> bool,
 ) -> UInt64Array {
     let offsets = map.value_offsets();
@@ -460,10 +458,8 @@ fn find_entries(
             if map.is_null(map_row) || key.array.is_null(key_row) {
                 return None;
             }
-            let start = offsets[map_row].as_usize();
-            let end = offsets[map_row + 1].as_usize();
-            (start..end)
-                .find(|&entry| matches(entry - base, key_row))
+            (offsets[map_row].as_usize()..offsets[map_row + 1].as_usize())
+                .find(|&entry| matches(entry, key_row))
                 .map(|entry| entry as u64)
         })
         .collect()
