@@ -21,7 +21,7 @@ use datafusion_common::{Result, ScalarValue, plan_datafusion_err, plan_err};
 
 use crate::ast::{self, IntervalUnit, Literal, NumberSuffix, UnaryOp};
 
-const MAX_DECIMAL_PRECISION: usize = 38;
+const MAX_DECIMAL_PRECISION: i64 = 38;
 const MICROS_PER_SECOND: i128 = 1_000_000;
 const MICROS_PER_DAY: i128 = 86_400 * MICROS_PER_SECOND;
 
@@ -100,19 +100,20 @@ fn decimal(text: &str) -> Result<ScalarValue> {
         None => (unsigned, 0),
     };
     let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits = format!("{int_part}{frac_part}");
-    let mut scale = frac_part.len() as i32 - exponent;
-    if scale < 0 {
-        digits.push_str(&"0".repeat((-scale) as usize));
-        scale = 0;
-    }
+    // Check the precision before padding: the exponent can ask for billions of
+    // zeros, and as an `i32` it can overflow the scale.
+    let scale = frac_part.len() as i64 - i64::from(exponent);
+    let zeros = (-scale).max(0);
+    let scale = scale.max(0);
+    let digits = format!("{int_part}{frac_part}");
     let significant = digits.trim_start_matches('0');
-    let precision = significant.len().max(1).max(scale as usize);
+    let precision = (significant.len().max(1) as i64 + zeros).max(scale);
     if precision > MAX_DECIMAL_PRECISION {
         return plan_err!(
             "Numeric literal {text} has {precision} digits, more than the maximum DECIMAL precision of {MAX_DECIMAL_PRECISION}"
         );
     }
+    let significant = format!("{significant}{}", "0".repeat(zeros as usize));
     let unscaled: i128 = if significant.is_empty() {
         0
     } else {
@@ -131,6 +132,9 @@ fn decimal(text: &str) -> Result<ScalarValue> {
 /// The bytes of a hex string literal. An odd number of digits is padded on
 /// the left with a zero, as Spark does.
 pub(crate) fn hex_string(hex: &str) -> Result<ScalarValue> {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return plan_err!("Invalid hex string literal X'{hex}'");
+    }
     let padded = if hex.len() % 2 == 1 {
         format!("0{hex}")
     } else {

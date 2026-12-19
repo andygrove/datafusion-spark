@@ -137,6 +137,28 @@ pub(crate) fn widen_set_operation_inputs(
     Ok((cast_columns(left, &widen)?, cast_columns(right, &widen)?))
 }
 
+/// Applies the widening to `expr IN (subquery)`, where `subquery` has one
+/// column.
+pub(crate) fn widen_in_subquery(
+    expr: Expr,
+    subquery: Arc<LogicalPlan>,
+    schema: &DFSchema,
+) -> Result<(Expr, Arc<LogicalPlan>)> {
+    let Ok(expr_type) = expr.get_type(schema) else {
+        return Ok((expr, subquery));
+    };
+    if !needs_widening([&expr_type, subquery.schema().field(0).data_type()]) {
+        return Ok((expr, subquery));
+    }
+    let expr = if value_type(&expr_type).is_decimal() {
+        cast(expr, DataType::Float64)
+    } else {
+        expr
+    };
+    let subquery = cast_columns(Arc::unwrap_or_clone(subquery), &[true])?;
+    Ok((expr, Arc::new(subquery)))
+}
+
 /// Projects `plan` with the `DECIMAL` columns marked in `widen` cast to
 /// `DOUBLE`, keeping their names.
 fn cast_columns(plan: LogicalPlan, widen: &[bool]) -> Result<LogicalPlan> {

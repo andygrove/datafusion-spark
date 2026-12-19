@@ -13,6 +13,8 @@ use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::utils::{expr_as_column_expr, find_column_exprs};
 use datafusion_expr::{Expr, LogicalPlan};
 
+use super::using::{is_internal, visible_fields};
+
 /// The result of looking up a column by name.
 pub(crate) enum Lookup<'s> {
     Found(Option<&'s TableReference>, &'s FieldRef),
@@ -28,7 +30,7 @@ pub(crate) fn qualifier_matches(
     qualifier: Option<&TableReference>,
     parts: &[String],
 ) -> bool {
-    let Some(qualifier) = qualifier else {
+    let Some(qualifier) = qualifier.filter(|q| !is_internal(q)) else {
         return false;
     };
     let eq = |a: Option<&str>, b: &str| a.is_some_and(|a| a.eq_ignore_ascii_case(b));
@@ -48,34 +50,29 @@ pub(crate) fn qualifier_matches(
 }
 
 /// Finds the column `name`, optionally qualified by `qualifier`, comparing
-/// names case-insensitively as Spark does. An exact-case match wins over
-/// other matches.
+/// names case-insensitively as Spark does. Without a qualifier, the key
+/// columns of a `USING` join are one column.
 pub(crate) fn lookup_column<'s>(
     schema: &'s DFSchema,
     qualifier: Option<&[String]>,
     name: &str,
 ) -> Lookup<'s> {
-    let matches: Vec<(Option<&TableReference>, &FieldRef)> = schema
-        .iter()
-        .filter(|(q, f)| {
-            f.name().eq_ignore_ascii_case(name)
-                && qualifier.is_none_or(|parts| qualifier_matches(*q, parts))
-        })
-        .collect();
-    let exact: Vec<_> = matches
-        .iter()
-        .filter(|(_, f)| f.name() == name)
-        .copied()
-        .collect();
-    let candidates = if exact.is_empty() { matches } else { exact };
+    let mut candidates = match qualifier {
+        None => visible_fields(schema),
+        Some(parts) => schema
+            .iter()
+            .filter(|(q, _)| qualifier_matches(*q, parts))
+            .collect(),
+    };
+    candidates.retain(|(_, f)| f.name().eq_ignore_ascii_case(name));
     match candidates.as_slice() {
         [] => Lookup::NotFound,
         [(q, f)] => Lookup::Found(*q, f),
         many => Lookup::Ambiguous(
             many.iter()
                 .map(|(q, f)| match q {
-                    Some(q) => format!("{q}.{}", f.name()),
-                    None => f.name().to_string(),
+                    Some(q) if !is_internal(q) => format!("{q}.{}", f.name()),
+                    _ => f.name().to_string(),
                 })
                 .collect(),
         ),

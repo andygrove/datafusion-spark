@@ -20,13 +20,14 @@ use datafusion_expr::expr::GroupingSet;
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilderOptions;
 use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::{
-    expand_wildcard, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
+    expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
 };
 use datafusion_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Partitioning, SortExpr, lit,
 };
 
 use super::expr::sort_expr;
+use super::using::{end_key_scope, project_visible, visible_fields};
 use super::utils::{
     check_columns_satisfy_exprs, column_expr, output_column, rebase_expr,
     resolve_columns, unalias,
@@ -114,12 +115,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         };
         let plan =
             self.plan_limit(plan, query.limit.as_ref(), query.offset.as_ref(), &mut ctx)?;
-        query
+        let plan = query
             .pipe_operators
             .iter()
             .try_fold(plan, |plan, operator| {
                 self.plan_pipe_operator(plan, operator, &mut ctx)
-            })
+            })?;
+        end_key_scope(project_visible(plan)?)
     }
 
     pub(crate) fn plan_set_expr(
@@ -345,7 +347,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 s.with_expr(expr)
             })
             .collect();
-        sort(plan, order_by)
+        end_key_scope(sort(plan, order_by)?)
     }
 
     /// Plans the select list against `plan`, expanding wildcards.
@@ -373,14 +375,11 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     );
                 }
                 SelectItem::Wildcard(wildcard) => {
-                    let mut columns: Vec<Expr> = match &wildcard.qualifier {
-                        None => expand_wildcard(schema, plan, None)?,
-                        Some(qualifier) => self
-                            .wildcard_fields(Some(qualifier), schema)?
-                            .into_iter()
-                            .map(|(q, f)| column_expr(q, f))
-                            .collect(),
-                    };
+                    let mut columns: Vec<Expr> = self
+                        .wildcard_fields(wildcard.qualifier.as_ref(), schema)?
+                        .into_iter()
+                        .map(|(q, f)| column_expr(q, f))
+                        .collect();
                     for name in &wildcard.except {
                         let reference = match name.0.as_slice() {
                             [single] => ast::Expr::Identifier(single.clone()),
@@ -454,6 +453,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         // Each grouping set is one choice from every item.
         let mut sets: Vec<Vec<Expr>> = vec![vec![]];
         for item_sets in sets_per_item {
+            check_grouping_sets(sets.len().saturating_mul(item_sets.len()))?;
             sets = sets
                 .iter()
                 .flat_map(|prefix| {
@@ -506,10 +506,8 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     .iter()
                     .map(|s| plan_set(s, ctx))
                     .collect::<Result<Vec<_>>>()?;
-                if sets.len() > 12 {
-                    return plan_err!("CUBE supports at most 12 grouping elements");
-                }
                 let n = sets.len();
+                check_grouping_sets(1usize.checked_shl(n as u32).unwrap_or(usize::MAX))?;
                 (0..1usize << n)
                     .rev()
                     .map(|mask| {
@@ -529,6 +527,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                             self.grouping_sets_of(item, select_exprs, schema, ctx)?,
                         ),
                     }
+                    check_grouping_sets(result.len())?;
                 }
                 result
             }
@@ -773,36 +772,38 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         match operator {
             PipeOperator::Select(items) => {
                 let exprs = self.plan_select_items(items, &plan, ctx)?;
-                LogicalPlanBuilder::from(plan).project(exprs)?.build()
+                end_key_scope(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
             }
             PipeOperator::Extend(items) => {
-                let mut exprs: Vec<Expr> =
-                    schema.iter().map(|(q, f)| column_expr(q, f)).collect();
+                let mut exprs: Vec<Expr> = visible_fields(&schema)
+                    .into_iter()
+                    .map(|(q, f)| column_expr(q, f))
+                    .collect();
                 exprs.extend(self.plan_select_items(items, &plan, ctx)?);
                 LogicalPlanBuilder::from(plan).project(exprs)?.build()
             }
             PipeOperator::Set(assignments) => {
+                let fields = visible_fields(&schema);
                 let mut exprs: Vec<Expr> =
-                    schema.iter().map(|(q, f)| column_expr(q, f)).collect();
+                    fields.iter().map(|(q, f)| column_expr(*q, f)).collect();
                 for (column, value) in assignments {
-                    let position = schema
-                        .fields()
+                    let position = fields
                         .iter()
-                        .position(|f| f.name().eq_ignore_ascii_case(&column.value))
+                        .position(|(_, f)| f.name().eq_ignore_ascii_case(&column.value))
                         .ok_or_else(|| {
                             datafusion_common::plan_datafusion_err!(
                                 "|> SET column {} is not in the input",
                                 column.value
                             )
                         })?;
-                    let name = schema.field(position).name().clone();
+                    let name = fields[position].1.name().clone();
                     exprs[position] = self.plan_expr(value, &schema, ctx)?.alias(name);
                 }
                 LogicalPlanBuilder::from(plan).project(exprs)?.build()
             }
             PipeOperator::Drop(columns) => {
-                let exprs: Vec<Expr> = schema
-                    .iter()
+                let exprs: Vec<Expr> = visible_fields(&schema)
+                    .into_iter()
                     .filter(|(_, f)| {
                         !columns
                             .iter()
@@ -812,7 +813,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     .collect();
                 LogicalPlanBuilder::from(plan).project(exprs)?.build()
             }
-            PipeOperator::As(alias) => LogicalPlanBuilder::from(plan)
+            PipeOperator::As(alias) => LogicalPlanBuilder::from(project_visible(plan)?)
                 .alias(TableReference::bare(normalize_name(alias)))?
                 .build(),
             PipeOperator::Where(predicate) => {
@@ -843,10 +844,22 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 query,
             } => {
                 let right = self.plan_query(query, ctx)?;
-                set_operation(plan, *op, *quantifier, right)
+                set_operation(project_visible(plan)?, *op, *quantifier, right)
             }
         }
     }
+}
+
+/// Fails if a `GROUP BY` expands to more grouping sets than DataFusion
+/// allows, before they are built.
+fn check_grouping_sets(count: usize) -> Result<()> {
+    const MAX_GROUPING_SETS: usize = 4096;
+    if count > MAX_GROUPING_SETS {
+        return plan_err!(
+            "GROUP BY expands to more than {MAX_GROUPING_SETS} grouping sets"
+        );
+    }
+    Ok(())
 }
 
 fn set_operation(
@@ -856,14 +869,23 @@ fn set_operation(
     right: LogicalPlan,
 ) -> Result<LogicalPlan> {
     let all = quantifier == SetQuantifier::All;
+    if all && op != SetOperator::Union {
+        // DataFusion plans these as semi and anti joins, so one matching row
+        // on the right keeps or removes every copy on the left.
+        let name = match op {
+            SetOperator::Intersect => "INTERSECT",
+            _ => "EXCEPT",
+        };
+        return not_impl_err!("{name} ALL is not supported");
+    }
     let (left, right) = super::coercion::widen_set_operation_inputs(left, right)?;
     match op {
         SetOperator::Union if all => LogicalPlanBuilder::from(left).union(right)?.build(),
         SetOperator::Union => LogicalPlanBuilder::from(left)
             .union_distinct(right)?
             .build(),
-        SetOperator::Intersect => LogicalPlanBuilder::intersect(left, right, all),
-        SetOperator::Except => LogicalPlanBuilder::except(left, right, all),
+        SetOperator::Intersect => LogicalPlanBuilder::intersect(left, right, false),
+        SetOperator::Except => LogicalPlanBuilder::except(left, right, false),
     }
 }
 

@@ -592,3 +592,333 @@ async fn out_of_range_literals_and_table_function_arguments() {
         ["| 1     |", "| 2     |", "| 3     |"]
     );
 }
+
+/// The rows of a query's result, without the table borders.
+async fn rows(sql: &str) -> Vec<String> {
+    let table = query(sql).await;
+    let lines = lines(&table);
+    lines[1..lines.len() - 1]
+        .iter()
+        .filter(|line| !line.starts_with('+'))
+        .map(|line| {
+            let cells: Vec<_> =
+                line.trim_matches('|').split('|').map(str::trim).collect();
+            cells.join(",")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn insert_by_name_rejects_duplicate_columns() {
+    let ctx = context().await;
+    run(&ctx, "CREATE TABLE trg(a INT, b INT) USING parquet").await;
+    let err = ctx
+        .spark_sql("INSERT INTO trg BY NAME SELECT 1 AS a, 2 AS A")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Ambiguous column name"), "{err}");
+    let count = run(&ctx, "SELECT count(*) AS n FROM trg").await;
+    assert_eq!(lines(&count)[3], "| 0 |");
+
+    run(&ctx, "INSERT INTO trg BY NAME SELECT 1 AS B, 2 AS A").await;
+    let table = run(&ctx, "SELECT * FROM trg").await;
+    assert_eq!(lines(&table)[3], "| 2 | 1 |");
+}
+
+#[tokio::test]
+async fn path_option_is_the_table_location() {
+    let file = std::env::temp_dir().join(format!(
+        "datafusion_spark_sql_path_option_{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&file, "{\"v\":42}\n").unwrap();
+    let path = file.display();
+    let ctx = context().await;
+    for (table, options) in [
+        ("e1", format!("OPTIONS (path '{path}')")),
+        ("e2", format!("OPTIONS (PATH '{path}')")),
+        ("e3", format!("LOCATION '{path}'")),
+    ] {
+        run(
+            &ctx,
+            &format!("CREATE TABLE {table}(v INT) USING json {options}"),
+        )
+        .await;
+        let result = run(&ctx, &format!("SELECT * FROM {table}")).await;
+        assert_eq!(lines(&result)[3], "| 42 |", "{options}");
+    }
+    let err = ctx
+        .spark_sql(&format!(
+            "CREATE TABLE e4(v INT) USING json OPTIONS (path '{path}') LOCATION '{path}'"
+        ))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("only specify one"), "{err}");
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
+async fn decimal_and_double_compare_as_double_everywhere() {
+    assert_eq!(
+        rows(
+            "SELECT 1e-20 IS NOT DISTINCT FROM 0.0 AS a, 1e-20 <=> 0.0 AS b, \
+             1e-20 IS DISTINCT FROM 0.0 AS c, 1e-20 IN (SELECT 0.0) AS d, \
+             0.0 IN (SELECT 1e-20) AS e, 0.0 NOT IN (SELECT 1e-20) AS f, \
+             (1, 1e-20) IN ((1, 0.0)) AS g"
+        )
+        .await,
+        ["a,b,c,d,e,f,g", "false,false,true,false,false,true,false"]
+    );
+    for join in ["JOIN", "NATURAL JOIN"] {
+        let using = if join == "JOIN" { "USING (k)" } else { "" };
+        let sql = format!(
+            "SELECT count(*) AS n FROM (SELECT 1e-20 AS k) l {join} (SELECT 0.0 AS k) r {using}"
+        );
+        assert_eq!(rows(&sql).await, ["n", "0"], "{sql}");
+    }
+    // The key keeps the type of the side it comes from. A full join widens it.
+    let join = |kind: &str| {
+        format!(
+            "SELECT k FROM (SELECT 1.0 AS k) l {kind} JOIN (SELECT 1e0 AS k) r USING (k)"
+        )
+    };
+    assert_eq!(types(&join("INNER")).await, [DataType::Decimal128(2, 1)]);
+    assert_eq!(types(&join("RIGHT")).await, [DataType::Float64]);
+    assert_eq!(types(&join("FULL")).await, [DataType::Float64]);
+    assert_eq!(rows(&join("INNER")).await, ["k", "1.0"]);
+}
+
+#[tokio::test]
+async fn row_in_list_compares_null_fields_as_equal() {
+    assert_eq!(
+        rows(
+            "SELECT (1, CAST(NULL AS INT)) IN ((1, CAST(NULL AS INT))) AS a, \
+             (1, CAST(NULL AS INT)) NOT IN ((1, 2)) AS b, \
+             (1, NULL) IN ((1, 2)) AS c, (1, NULL) IN ((2, 3), (1, NULL)) AS d"
+        )
+        .await,
+        ["a,b,c,d", "true,true,false,true"]
+    );
+}
+
+#[tokio::test]
+async fn names_that_differ_in_case_are_ambiguous() {
+    for sql in [
+        "SELECT id FROM (SELECT 1 AS id) l CROSS JOIN (SELECT 2 AS ID) r",
+        "SELECT a FROM (SELECT 1 AS a, 2 AS A) t",
+        "SELECT t.a FROM (SELECT 1 AS a, 2 AS A) t",
+        "SELECT 1 FROM (SELECT 1 AS id) l CROSS JOIN (SELECT 2 AS ID) r \
+         WHERE EXISTS (SELECT 1 FROM u WHERE a = id)",
+        // The key of the first join is one column, and `c.k` is another.
+        "SELECT k FROM (SELECT 1 AS k) a JOIN (SELECT 1 AS k) b USING (k) \
+         JOIN (SELECT 3 AS k) c ON true",
+        // The key is an ordinary column outside the query.
+        "SELECT k FROM (SELECT k, a.k FROM (SELECT 1 AS k) a JOIN (SELECT 1 AS k) b USING (k))",
+    ] {
+        let err = error(sql).await;
+        assert!(err.contains("is ambiguous"), "{sql}: {err}");
+    }
+    // A select alias comes before the input for ORDER BY.
+    assert_eq!(
+        rows("SELECT l.id AS id FROM (SELECT 1 AS id) l, (SELECT 2 AS id) r ORDER BY id")
+            .await,
+        ["id", "1"]
+    );
+}
+
+#[tokio::test]
+async fn using_joins_expose_one_key() {
+    let l = "(SELECT 0 AS a, 1 AS k) l";
+    let r = "(SELECT 2 AS k, 9 AS b) r";
+    for (sql, expected) in [
+        (
+            format!(
+                "SELECT k, l.k AS lk, r.k AS rk FROM {l} FULL JOIN {r} USING (k) ORDER BY k"
+            ),
+            vec!["k,lk,rk", "1,1,", "2,,2"],
+        ),
+        (
+            format!("SELECT * FROM {l} FULL JOIN {r} USING (k) ORDER BY k"),
+            vec!["k,a,b", "1,0,", "2,,9"],
+        ),
+        (
+            format!("SELECT * FROM {l} NATURAL FULL JOIN {r} ORDER BY k"),
+            vec!["k,a,b", "1,0,", "2,,9"],
+        ),
+        (
+            format!("SELECT * FROM {l} NATURAL RIGHT JOIN {r}"),
+            vec!["k,a,b", "2,,9"],
+        ),
+        (
+            format!("SELECT k, l.k FROM {l} LEFT JOIN {r} USING (k)"),
+            vec!["k,k", "1,1"],
+        ),
+        (
+            format!(
+                "SELECT k, count(*) AS n FROM {l} FULL JOIN {r} USING (k) GROUP BY k ORDER BY k"
+            ),
+            vec!["k,n", "1,1", "2,1"],
+        ),
+        (
+            "WITH l AS (SELECT 0 AS a, 1 AS k), r AS (SELECT 2 AS k, 9 AS b) \
+             SELECT x.* FROM (l FULL JOIN r USING (k)) x ORDER BY x.k"
+                .to_string(),
+            vec!["k,a,b", "1,0,", "2,,9"],
+        ),
+        (
+            format!("SELECT * EXCEPT (k) FROM {l} RIGHT JOIN {r} USING (k)"),
+            vec!["a,b", ",9"],
+        ),
+        (
+            format!("SELECT * FROM {l} LEFT SEMI JOIN (SELECT 1 AS k) s USING (k)"),
+            vec!["a,k", "0,1"],
+        ),
+        (
+            "SELECT * FROM (SELECT 1 AS K) l JOIN (SELECT 1 AS k) r USING (k)"
+                .to_string(),
+            vec!["K", "1"],
+        ),
+        (
+            "SELECT *, a.k AS ak, b.k AS bk, c.k AS ck FROM (SELECT 1 AS k) a \
+             FULL JOIN (SELECT 2 AS k) b USING (k) \
+             FULL JOIN (SELECT 2 AS k, 7 AS z) c USING (k) ORDER BY k"
+                .to_string(),
+            vec!["k,z,ak,bk,ck", "1,,1,,", "2,7,,2,2"],
+        ),
+        (
+            format!("FROM {l} |> FULL JOIN {r} USING (k) |> ORDER BY k"),
+            vec!["k,a,b", "1,0,", "2,,9"],
+        ),
+        (
+            format!("FROM {l} |> RIGHT JOIN {r} USING (k) |> DROP k"),
+            vec!["a,b", ",9"],
+        ),
+        (
+            format!("FROM {l} |> RIGHT JOIN {r} USING (k) |> SET k = 5"),
+            vec!["k,a,b", "5,,9"],
+        ),
+        (
+            format!("FROM {l} |> RIGHT JOIN {r} USING (k) |> EXTEND r.k + 1 AS c"),
+            vec!["k,a,b,c", "2,,9,3"],
+        ),
+        (
+            format!("FROM {l} |> RIGHT JOIN {r} USING (k) |> AS x |> SELECT x.k"),
+            vec!["k", "2"],
+        ),
+        (
+            format!(
+                "SELECT k FROM {l} RIGHT JOIN {r} USING (k) \
+                 WHERE EXISTS (SELECT 1 FROM (SELECT 2 AS j) s WHERE j = k)"
+            ),
+            vec!["k", "2"],
+        ),
+    ] {
+        assert_eq!(rows(&sql).await, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn natural_join_without_shared_names_keeps_its_type() {
+    assert_eq!(
+        rows(
+            "SELECT a, b FROM (SELECT 1 AS a) l \
+             NATURAL LEFT JOIN (SELECT 2 AS b WHERE false) r"
+        )
+        .await,
+        ["a,b", "1,"]
+    );
+}
+
+#[tokio::test]
+async fn grouping_set_products_are_limited() {
+    let columns: Vec<String> = (0..13).map(|i| format!("{i} AS c{i}")).collect();
+    let from = format!("FROM (SELECT {}) t", columns.join(", "));
+    let names = |range: std::ops::Range<usize>| {
+        range
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let err = error(&format!(
+        "SELECT count(*) {from} GROUP BY CUBE({}), CUBE({})",
+        names(0..7),
+        names(7..13)
+    ))
+    .await;
+    assert!(err.contains("grouping sets"), "{err}");
+    let cube = format!("CUBE({})", names(0..12));
+    let err = error(&format!(
+        "SELECT count(*) {from} GROUP BY GROUPING SETS ({cube}, {cube})"
+    ))
+    .await;
+    assert!(err.contains("grouping sets"), "{err}");
+    // 4,096 grouping sets is allowed.
+    let sql = format!(
+        "SELECT count(*) {from} GROUP BY CUBE({}), CUBE({})",
+        names(0..6),
+        names(6..12)
+    );
+    context().await.spark_sql(&sql).await.unwrap();
+}
+
+#[tokio::test]
+async fn extreme_literals_are_errors() {
+    for sql in [
+        "SELECT 1e-2147483648BD",
+        "SELECT 1e2147483647BD",
+        "SELECT 0e2147483647BD",
+        "SELECT 1e38BD",
+        "SELECT 1e-39BD",
+        "SELECT X'中'",
+        "SELECT X'+F'",
+    ] {
+        let err = error(sql).await;
+        assert!(
+            err.contains("DECIMAL precision") || err.contains("Invalid hex"),
+            "{sql}: {err}"
+        );
+    }
+    assert_eq!(
+        types("SELECT 1e37BD, 0e10BD, 0BD, 0.00BD, 0e-5BD, 0.0e3BD").await,
+        [
+            DataType::Decimal128(38, 0),
+            DataType::Decimal128(11, 0),
+            DataType::Decimal128(1, 0),
+            DataType::Decimal128(2, 2),
+            DataType::Decimal128(5, 5),
+            DataType::Decimal128(3, 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn except_all_and_intersect_all_are_not_supported() {
+    for op in ["EXCEPT ALL", "MINUS ALL", "INTERSECT ALL"] {
+        let err = error(&format!(
+            "SELECT x FROM VALUES (1), (1) AS l(x) {op} SELECT 1"
+        ))
+        .await;
+        assert!(err.contains("not supported"), "{op}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn count_distinct_star_counts_distinct_rows() {
+    assert_eq!(
+        rows("SELECT count(DISTINCT *) AS n FROM VALUES (1), (2), (2), (NULL) AS t(a)")
+            .await,
+        ["n", "2"]
+    );
+    assert_eq!(
+        rows("SELECT count(*) AS n FROM VALUES (1), (2), (NULL) AS t(a)").await,
+        ["n", "3"]
+    );
+}
+
+#[tokio::test]
+async fn map_of_two_arrays_has_one_entry() {
+    assert_eq!(
+        rows("SELECT cardinality(map(array(1, 2), array(3, 4))) AS n").await,
+        ["n", "1"]
+    );
+}
