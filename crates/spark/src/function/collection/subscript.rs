@@ -8,16 +8,14 @@ use arrow::array::{AsArray, Int32Array};
 use arrow::datatypes::{DataType, Int64Type};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_common::{Result, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
     Signature, Volatility,
 };
 use datafusion_macros::user_doc;
 
-use super::element_at::{
-    Argument, array_element, element_type, key_value_fields, map_value,
-};
+use super::element_at::{Argument, element_type, extract, key_value_fields};
 use crate::EvalMode;
 use crate::function::implicit_cast::{is_atomic, is_datetime, is_fractional};
 use crate::function::nullability::{SparkNullability, spark_nullability};
@@ -192,8 +190,6 @@ fn can_cast_key(from: &DataType, to: &DataType, ansi_mode: bool, nested: bool) -
 fn subscript(args: &ScalarFunctionArgs, eval_mode: EvalMode) -> Result<ColumnarValue> {
     let [base, index] = take_function_args("spark_subscript", &args.args)?;
     let (base, mut index) = (Argument::try_new(base)?, Argument::try_new(index)?);
-    let all_scalar = base.is_scalar && index.is_scalar;
-    let num_rows = if all_scalar { 1 } else { args.number_rows };
 
     if !matches!(base.array.data_type(), DataType::Map(_, _)) {
         let Some(indexes) = index.array.as_primitive_opt::<Int64Type>() else {
@@ -207,30 +203,7 @@ fn subscript(args: &ScalarFunctionArgs, eval_mode: EvalMode) -> Result<ColumnarV
         index.array = Arc::new(indexes);
     }
     let resolve = |index, len| resolve_index(index, len, eval_mode);
-    let result = match base.array.data_type() {
-        DataType::List(_) => {
-            let list = base.array.as_list::<i32>();
-            array_element(list, &base, &index, num_rows, resolve)?
-        }
-        DataType::LargeList(_) => {
-            let list = base.array.as_list::<i64>();
-            array_element(list, &base, &index, num_rows, resolve)?
-        }
-        DataType::Map(_, _) => map_value(base.array.as_map(), &base, &index, num_rows)?,
-        other => {
-            return internal_err!(
-                "spark_subscript expects an array or a map, got {other}"
-            );
-        }
-    };
-
-    if all_scalar {
-        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-            &result, 0,
-        )?))
-    } else {
-        Ok(ColumnarValue::Array(result))
-    }
+    extract(&base, &index, args.number_rows, resolve)
 }
 
 /// Checks a 0-based `index`. It is `None` out of bounds, or an error with ANSI mode on.
