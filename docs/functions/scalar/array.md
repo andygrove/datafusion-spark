@@ -25,6 +25,7 @@ Part of the [datafusion-spark function reference](../README.md).
 - [shuffle](#shuffle)
 - [size](#size)
 - [slice](#slice)
+- [spark_subscript](#spark_subscript)
 - [try_element_at](#try_element_at)
 
 ## `array`
@@ -276,6 +277,28 @@ slice(x, start, length)
 [3, 4]
 > SELECT slice(array(1, 2, 3, 4), 100, 2);
 []
+```
+
+## `spark_subscript`
+
+Returns `base[index]` as Spark does: the element of an array at a 0-based index, or the value of a map for a key. Spark has no function of this name. It is for planners that plan Spark's `[]` syntax, as DataFusion's own `[]` is 1-based. An array index that is negative or past the end is an error if `datafusion.execution.enable_ansi_mode` is on, and returns NULL if it is off. A BIGINT index is truncated to an INT, as in Spark. A key that is not in the map returns NULL in both modes. Unlike in `element_at`, the key is cast to the key type of the map, so a string finds a numeric key. For floating point keys, also inside arrays and structs, NaN is equal to NaN and -0.0 is equal to 0.0.
+
+```sql
+spark_subscript(base, index)
+```
+
+### Arguments
+
+- **base**: Array or map expression. NULL returns NULL.
+- **index**: For an array, an index of any integer type. For a map, the key to look up. NULL returns NULL.
+
+### Example
+
+```sql
+> SELECT spark_subscript(array(1, 2, 3), 0);
+1
+> SELECT spark_subscript(map_from_arrays(array(1, 2), array('a', 'b')), '2');
+b
 ```
 
 ## `try_element_at`

@@ -712,33 +712,39 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
 
     fn plan_subscript(&self, base: Expr, index: Expr, schema: &DFSchema) -> Result<Expr> {
         match base.get_type(schema)? {
-            DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => {
-                // Spark indexes arrays from 0, DataFusion's array_element from 1.
-                let index = match index {
-                    Expr::Literal(ScalarValue::Int32(Some(i)), _) => {
-                        lit(i64::from(i) + 1)
-                    }
-                    Expr::Literal(ScalarValue::Int64(Some(i)), _) => lit(i + 1),
-                    other => {
-                        binary(cast(other, DataType::Int64), Operator::Plus, lit(1i64))
-                    }
-                };
-                self.call_function("array_element", vec![base, index])
-                    .ok_or_else(|| {
-                        plan_datafusion_err!("Array subscripts require array_element")
-                    })
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+                if matches!(field.data_type(), DataType::Struct(_))
+                    && matches!(&index, Expr::Literal(v, _) if v.data_type().is_string() && !v.is_null()) =>
+            {
+                not_impl_err!("Extracting a field from an array of structs")
             }
-            DataType::Map(..) => self
-                .call_function("get_field", vec![base, index])
-                .ok_or_else(|| plan_datafusion_err!("Map subscripts require get_field")),
+            DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(..)
+            | DataType::Map(..) => self.subscript(base, index),
             DataType::Struct(_) => match index {
                 Expr::Literal(ScalarValue::Utf8(Some(name)), _) => {
                     self.field_access(base, &name, schema)
                 }
                 _ => plan_err!("A struct subscript must be a string literal field name"),
             },
+            DataType::Null => Ok(lit(ScalarValue::Null)),
             other => plan_err!("Cannot subscript a value of type {other}"),
         }
+    }
+
+    /// `base[index]` of an array or a map. DataFusion's `array_element` and `get_field` do not
+    /// follow Spark: array indexes start at 1 and can be negative, and map keys must be
+    /// literals of the key type.
+    fn subscript(&self, base: Expr, index: Expr) -> Result<Expr> {
+        self.call_function("spark_subscript", vec![base, index])
+            .ok_or_else(|| {
+                plan_datafusion_err!(
+                    "Array and map subscripts require the spark_subscript function"
+                )
+            })
     }
 
     /// `base.name`, where `base` is a struct (fields are matched
@@ -769,7 +775,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     })?;
                 field.name().clone()
             }
-            DataType::Map(..) => name.to_string(),
+            DataType::Map(..) => return self.subscript(base, lit(name)),
             other => {
                 return plan_err!(
                     "Cannot access field {name} of {base}, which is {other}"

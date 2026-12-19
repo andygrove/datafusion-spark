@@ -184,14 +184,14 @@ impl ScalarUDFImpl for SparkTryElementAt {
 }
 
 /// The key and value fields of a map's entries field.
-fn key_value_fields(entries: &Field) -> Result<(&FieldRef, &FieldRef)> {
+pub(super) fn key_value_fields(entries: &Field) -> Result<(&FieldRef, &FieldRef)> {
     match entries.data_type() {
         DataType::Struct(fields) if fields.len() == 2 => Ok((&fields[0], &fields[1])),
         other => internal_err!("map entries must be a struct of two fields, got {other}"),
     }
 }
 
-fn element_type(arg_types: &[DataType]) -> Result<DataType> {
+pub(super) fn element_type(arg_types: &[DataType]) -> Result<DataType> {
     let [container, _] = take_function_args("element_at", arg_types)?;
     match container {
         DataType::List(field) | DataType::LargeList(field) => {
@@ -262,13 +262,13 @@ fn coerce_container_and_key(
 
 /// An argument that is either one value per row, or a single value for every row. A literal
 /// array or map is not repeated for each row.
-struct Argument {
-    array: ArrayRef,
-    is_scalar: bool,
+pub(super) struct Argument {
+    pub(super) array: ArrayRef,
+    pub(super) is_scalar: bool,
 }
 
 impl Argument {
-    fn try_new(value: &ColumnarValue) -> Result<Self> {
+    pub(super) fn try_new(value: &ColumnarValue) -> Result<Self> {
         Ok(match value {
             ColumnarValue::Array(array) => Self {
                 array: Arc::clone(array),
@@ -293,14 +293,15 @@ fn element_at(args: &ScalarFunctionArgs, eval_mode: EvalMode) -> Result<Columnar
     let all_scalar = container.is_scalar && key.is_scalar;
     let num_rows = if all_scalar { 1 } else { args.number_rows };
 
+    let resolve = |index, len| resolve_index(index, len, eval_mode);
     let result = match container.array.data_type() {
         DataType::List(_) => {
             let list = container.array.as_list::<i32>();
-            array_element(list, &container, &key, num_rows, eval_mode)?
+            array_element(list, &container, &key, num_rows, resolve)?
         }
         DataType::LargeList(_) => {
             let list = container.array.as_list::<i64>();
-            array_element(list, &container, &key, num_rows, eval_mode)?
+            array_element(list, &container, &key, num_rows, resolve)?
         }
         DataType::Map(_, _) => {
             map_value(container.array.as_map(), &container, &key, num_rows)?
@@ -319,12 +320,14 @@ fn element_at(args: &ScalarFunctionArgs, eval_mode: EvalMode) -> Result<Columnar
     }
 }
 
-fn array_element<O: OffsetSizeTrait>(
+/// Takes one element per row. `resolve` turns an index and the length of the array into the
+/// 0-based position of the element, or `None` for a NULL result.
+pub(super) fn array_element<O: OffsetSizeTrait>(
     list: &GenericListArray<O>,
     container: &Argument,
     index: &Argument,
     num_rows: usize,
-    eval_mode: EvalMode,
+    resolve: impl Fn(i32, usize) -> Result<Option<usize>>,
 ) -> Result<ArrayRef> {
     let Some(indexes) = index.array.as_primitive_opt::<Int32Type>() else {
         return internal_err!(
@@ -342,7 +345,7 @@ fn array_element<O: OffsetSizeTrait>(
             }
             let start = offsets[list_row].as_usize();
             let len = offsets[list_row + 1].as_usize() - start;
-            let position = resolve_index(indexes.value(index_row), len, eval_mode)?;
+            let position = resolve(indexes.value(index_row), len)?;
             Ok(position.map(|position| (start + position) as u64))
         })
         .collect::<Result<UInt64Array>>()?;
@@ -376,7 +379,7 @@ fn resolve_index(index: i32, len: usize, eval_mode: EvalMode) -> Result<Option<u
     }))
 }
 
-fn map_value(
+pub(super) fn map_value(
     map: &MapArray,
     container: &Argument,
     key: &Argument,

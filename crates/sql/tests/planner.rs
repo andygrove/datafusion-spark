@@ -330,6 +330,55 @@ async fn expressions() {
     assert!(lines(&result)[3].contains("true"), "{result}");
 }
 
+/// Expected values from Spark 4.2.0.
+#[tokio::test]
+async fn subscripts() {
+    // Array indexes are 0-based, and a negative one does not count from the end.
+    let result = query(
+        "SELECT array(10, 20)[0] AS a, array(10, 20)[1L] AS b, array(10, 20)[-1] AS c, \
+         array(10, 20)[-2] AS d, array(10, 20)[2] AS e, array(array(1, 2))[0][1] AS f, \
+         NULL[0] AS g",
+    )
+    .await;
+    assert!(
+        result.contains("| 10 | 20 |   |   |   | 2 |   |"),
+        "{result}"
+    );
+    let result = query("SELECT id, xs[id] AS x FROM arrays ORDER BY id").await;
+    assert_eq!(
+        lines(&result)[3..6],
+        ["| 1  | 2 |", "| 2  |   |", "| 3  |   |"],
+        "{result}"
+    );
+
+    // A map key is cast to the key type, and does not have to be a literal.
+    let result = query(
+        "SELECT m['1'] AS a, m[2L] AS b, m[k] AS c, m[3] AS d \
+         FROM (SELECT map_from_arrays(array(1, 2), array('x', 'y')) AS m, 2 AS k)",
+    )
+    .await;
+    assert!(result.contains("| x | y | y |   |"), "{result}");
+    let result =
+        query("SELECT m.a AS a FROM (SELECT map_from_arrays(array('a'), array(1)) AS m)")
+            .await;
+    assert!(lines(&result)[3].contains("| 1 |"), "{result}");
+
+    let message = error("SELECT array(1, 2)['1']").await;
+    assert!(message.contains("UNEXPECTED_INPUT_TYPE"), "{message}");
+    let message = error("SELECT 'abc'[0]").await;
+    assert!(message.contains("Cannot subscript"), "{message}");
+    let message = error("SELECT array(named_struct('a', 1))['a']").await;
+    assert!(message.contains("array of structs"), "{message}");
+
+    let ctx = context().await;
+    ctx.sql("SET datafusion.execution.enable_ansi_mode = true")
+        .await
+        .unwrap();
+    let df = ctx.spark_sql("SELECT array(1, 2)[-2]").await.unwrap();
+    let message = df.collect().await.unwrap_err().to_string();
+    assert!(message.contains("INVALID_ARRAY_INDEX"), "{message}");
+}
+
 #[tokio::test]
 async fn intervals() {
     assert_eq!(
