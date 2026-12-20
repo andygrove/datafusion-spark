@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, FieldRef, IntervalMonthDayNano};
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, Spans, internal_datafusion_err, internal_err,
     not_impl_err, plan_datafusion_err, plan_err,
@@ -31,11 +31,13 @@ use datafusion_expr::{
 };
 
 use super::coercion::{
-    common_type_arguments, widen_decimal_float, widen_decimal_float_from,
-    widen_in_subquery,
+    common_type_arguments, unify_rows, value_type, widen_decimal_float,
+    widen_decimal_float_from, widen_in_subquery,
 };
 use super::using::{QualifiedField, is_internal, visible_fields};
-use super::utils::{Lookup, column_expr, lookup_column};
+use super::utils::{
+    Lookup, column_expr, lookup_column, qualifier_matches, select_output,
+};
 use super::{PlannerContext, SparkSqlPlanner, literal};
 use crate::ast::{
     self, BinaryOp, CastKind, FrameBound, FunctionArg, Ident, IsTest, LikePattern,
@@ -458,7 +460,9 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     return self.plan_literal(literal, true);
                 }
                 if let ast::Expr::Interval(interval) = expr {
-                    return Ok(lit(negate_scalar(literal::interval(interval)?)?));
+                    return Ok(lit(literal::negate_interval(literal::interval(
+                        interval,
+                    )?)?));
                 }
                 let arg = self.plan_expr_inner(expr, schema, ctx)?;
                 // Spark's function checks for overflow in ANSI mode.
@@ -621,12 +625,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         schema: &DFSchema,
         ctx: &mut PlannerContext,
     ) -> Result<Expr> {
-        // `(a, b) IN ((1, 2), (3, 4))` compares field by field. The rows are
-        // not null even where a field is, and null fields are equal.
-        if let ast::Expr::Row(left) = expr {
-            let mut disjuncts = vec![];
+        // `(a, b) IN ((1, 2), (3, 4))` compares structs. A struct is not null
+        // even where a field is, and null fields are equal. Each field has one
+        // type across all the rows.
+        if let Some(left) = as_row(expr) {
+            let mut rows = vec![self.plan_row_fields(left, schema, ctx)?];
             for item in list {
-                let ast::Expr::Row(right) = item else {
+                let Some(right) = as_row(item) else {
                     return plan_err!("IN list items must be rows like the value {expr}");
                 };
                 if right.len() != left.len() {
@@ -634,24 +639,21 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                         "IN list row {item} has a different number of fields than {expr}"
                     );
                 }
-                let mut conjuncts = vec![];
-                for ((l, _), (r, _)) in left.iter().zip(right) {
-                    conjuncts.push(widened_binary(
-                        self.plan_expr_inner(l, schema, ctx)?,
-                        Operator::IsNotDistinctFrom,
-                        self.plan_expr_inner(r, schema, ctx)?,
-                        schema,
-                    ));
-                }
-                disjuncts
-                    .push(conjuncts.into_iter().reduce(Expr::and).unwrap_or(lit(true)));
+                rows.push(self.plan_row_fields(right, schema, ctx)?);
             }
-            let matched = disjuncts.into_iter().reduce(Expr::or).unwrap_or(lit(false));
-            return Ok(if negated {
-                Expr::Not(Box::new(matched))
-            } else {
-                matched
-            });
+            // The names of the fields do not matter.
+            let mut structs = unify_rows(rows, schema)
+                .into_iter()
+                .map(|row| {
+                    let fields = row.into_iter().enumerate();
+                    self.named_struct(
+                        fields.map(|(i, e)| (format!("col{}", i + 1), e)).collect(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let list = structs.split_off(1);
+            let expr = structs.pop().expect("the tested row");
+            return Ok(Expr::InList(InList::new(Box::new(expr), list, negated)));
         }
         let mut operands = vec![self.plan_expr_inner(expr, schema, ctx)?];
         for e in list {
@@ -661,6 +663,17 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         let list = operands.split_off(1);
         let expr = operands.pop().expect("the tested value");
         Ok(Expr::InList(InList::new(Box::new(expr), list, negated)))
+    }
+
+    fn plan_row_fields(
+        &self,
+        row: &[(ast::Expr, Option<Ident>)],
+        schema: &DFSchema,
+        ctx: &mut PlannerContext,
+    ) -> Result<Vec<Expr>> {
+        row.iter()
+            .map(|(e, _)| self.plan_expr_inner(e, schema, ctx))
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -764,7 +777,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         let parts: Vec<String> = qualifier.0.iter().map(|p| p.value.clone()).collect();
         let fields: Vec<_> = schema
             .iter()
-            .filter(|(q, _)| super::utils::qualifier_matches(*q, &parts))
+            .filter(|(q, _)| qualifier_matches(*q, &parts))
             .collect();
         if fields.is_empty() {
             return plan_err!(
@@ -933,6 +946,9 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 Some(Arc::clone(field)),
             )));
         }
+        if let Some(selected) = select_output(&ctx.select_output, name)? {
+            return Ok(selected);
+        }
         match lookup_column(schema, None, name) {
             Lookup::Found(q, f) => return Ok(column_expr(q, f)),
             Lookup::Ambiguous(candidates) => return ambiguous(name, &candidates),
@@ -981,6 +997,18 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 Some(Arc::clone(field)),
             ));
             return self.nested_fields(base, &names[1..], schema);
+        }
+        // A field of a selected struct comes before a column of the input, but
+        // not before a selected column of that name.
+        let is_selected_column = ctx.select_output.iter().any(|e| {
+            matches!(e, Expr::Column(c) if c.name.eq_ignore_ascii_case(&names[names.len() - 1])
+                && qualifier_matches(c.relation.as_ref(), &names[..names.len() - 1]))
+        });
+        if !is_selected_column
+            && let Some(base) = select_output(&ctx.select_output, &names[0])?
+            && let Ok(field) = self.nested_fields(base, &names[1..], schema)
+        {
+            return Ok(field);
         }
         if let Some(expr) = self.resolve_compound(&names, schema, schema, false)? {
             return Ok(expr);
@@ -1071,6 +1099,20 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             }
         });
 
+        // The arguments of aggregate and window functions come from the input of
+        // the `SELECT`, also in its `ORDER BY`.
+        let mut input_ctx;
+        let ctx = if !ctx.select_output.is_empty()
+            && (function.over.is_some()
+                || self.context.get_aggregate_meta(&name).is_some())
+        {
+            input_ctx = ctx.clone();
+            input_ctx.select_output.clear();
+            &mut input_ctx
+        } else {
+            ctx
+        };
+
         if let Some(over) = &function.over {
             return self.plan_window_function(
                 &name,
@@ -1099,7 +1141,16 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 );
             }
             let arg = self.plan_expr_inner(arg, schema, ctx)?;
-            return Ok(cast(arg, self.convert_data_type(&data_type)?));
+            let data_type = self.convert_data_type(&data_type)?;
+            // Spark counts seconds since the epoch, and Arrow's cast counts
+            // microseconds.
+            if let Ok(from) = arg.get_type(schema)
+                && ((is_number(&from) && is_timestamp(&data_type))
+                    || (is_timestamp(&from) && is_number(&data_type)))
+            {
+                return not_impl_err!("{name} of {from} is not supported");
+            }
+            return Ok(cast(arg, data_type));
         }
 
         // datafusion-spark's `stack` is for `FROM`. Here it would return one
@@ -1435,7 +1486,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     Ok(ScalarValue::Utf8(Some(n.clone())))
                 }
                 (ast::FrameUnits::Range, ast::Expr::Interval(interval)) => {
-                    Ok(as_month_day_nano(literal::interval(interval)?))
+                    literal::as_month_day_nano(literal::interval(interval)?)
                 }
                 (ast::FrameUnits::Range, _) => {
                     plan_err!(
@@ -1660,8 +1711,25 @@ fn widen_case(
     (operand, when_then, else_result)
 }
 
+/// The fields of a row such as `(1, 2)`, which may be in more parentheses.
+fn as_row(expr: &ast::Expr) -> Option<&[(ast::Expr, Option<Ident>)]> {
+    match expr {
+        ast::Expr::Row(fields) => Some(fields),
+        ast::Expr::Nested(inner) => as_row(inner),
+        _ => None,
+    }
+}
+
 fn binary(left: Expr, op: Operator, right: Expr) -> Expr {
     Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
+}
+
+fn is_number(t: &DataType) -> bool {
+    value_type(t).is_numeric()
+}
+
+fn is_timestamp(t: &DataType) -> bool {
+    matches!(value_type(t), DataType::Timestamp(..))
 }
 
 /// True for `count(*)`, which counts rows. `count(DISTINCT *)` is different:
@@ -1706,41 +1774,6 @@ fn resolve_names(
         Some(params) => resolve_function_arguments(params, args, arg_names),
         None => plan_err!("{name} does not support named arguments"),
     }
-}
-
-fn negate_scalar(value: ScalarValue) -> Result<ScalarValue> {
-    Ok(match value {
-        ScalarValue::IntervalYearMonth(Some(v)) => {
-            ScalarValue::IntervalYearMonth(Some(-v))
-        }
-        ScalarValue::DurationMicrosecond(Some(v)) => {
-            ScalarValue::DurationMicrosecond(Some(-v))
-        }
-        ScalarValue::IntervalMonthDayNano(Some(v)) => {
-            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
-                -v.months,
-                -v.days,
-                -v.nanoseconds,
-            )))
-        }
-        other => return internal_err!("Cannot negate {other}"),
-    })
-}
-
-/// An interval as `Interval(MonthDayNano)`, which DataFusion's window frames
-/// accept for `RANGE` offsets.
-fn as_month_day_nano(value: ScalarValue) -> ScalarValue {
-    let value = match value {
-        ScalarValue::IntervalYearMonth(Some(months)) => {
-            IntervalMonthDayNano::new(months, 0, 0)
-        }
-        ScalarValue::DurationMicrosecond(Some(micros)) => {
-            IntervalMonthDayNano::new(0, 0, micros * 1_000)
-        }
-        ScalarValue::IntervalMonthDayNano(Some(v)) => v,
-        other => return other,
-    };
-    ScalarValue::IntervalMonthDayNano(Some(value))
 }
 
 fn available_columns(schema: &DFSchema) -> String {

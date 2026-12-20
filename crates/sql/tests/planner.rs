@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::common::{Result, TableReference};
+use datafusion::common::{Result, ScalarValue, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::LogicalPlan;
@@ -771,7 +771,20 @@ async fn using_joins_expose_one_key() {
         ),
         (
             format!("SELECT * FROM {l} LEFT SEMI JOIN (SELECT 1 AS k) s USING (k)"),
-            vec!["a,k", "0,1"],
+            vec!["k,a", "1,0"],
+        ),
+        (
+            "SELECT * FROM (SELECT 0 AS a, 1 AS k, 2 AS j) l \
+             LEFT ANTI JOIN (SELECT 5 AS k, 2 AS j) s USING (j, k)"
+                .to_string(),
+            vec!["j,k,a", "2,1,0"],
+        ),
+        (
+            format!(
+                "SELECT *, l.k AS lk FROM {l} JOIN (SELECT 1 AS k, 3 AS c) m USING (k) \
+                 LEFT SEMI JOIN (SELECT 3 AS c) s USING (c)"
+            ),
+            vec!["c,k,a,lk", "3,1,0,1"],
         ),
         (
             "SELECT * FROM (SELECT 1 AS K) l JOIN (SELECT 1 AS k) r USING (k)"
@@ -924,29 +937,271 @@ async fn map_of_two_arrays_has_one_entry() {
 }
 
 #[tokio::test]
-async fn recursive_ctes() {
-    let count = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
-                 SELECT n FROM r ORDER BY n";
-    assert_eq!(rows(count).await, ["n", "1", "2", "3"]);
-    let plain = "WITH RECURSIVE r AS (SELECT 1 AS n UNION SELECT 1) SELECT n FROM r";
-    assert_eq!(rows(plain).await, ["n", "1"]);
-    for (sql, expected) in [
-        (
-            "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
-            "requires UNION ALL",
-        ),
-        (
-            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3) SELECT n FROM r",
-            "cannot have",
-        ),
-        (
-            "WITH RECURSIVE r(n) AS (SELECT nope UNION ALL SELECT n + 1 FROM r) SELECT n FROM r",
-            "nope",
-        ),
+async fn recursive_ctes_are_not_supported() {
+    for sql in [
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM R) SELECT n FROM r",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT (SELECT max(n) FROM r)) SELECT n FROM r",
+        // Also if there is a table of that name, as in Spark.
+        "WITH RECURSIVE t AS (SELECT a FROM t) SELECT a FROM t",
     ] {
         let err = error(sql).await;
-        assert!(err.contains(expected), "{sql}: {err}");
+        assert!(err.contains("recursive CTE"), "{sql}: {err}");
     }
+    for (sql, expected) in [
+        (
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION SELECT 1) SELECT n FROM r",
+            "1",
+        ),
+        (
+            "WITH RECURSIVE r AS (WITH r AS (SELECT 5 AS n) SELECT n FROM r) SELECT n FROM r",
+            "5",
+        ),
+        (
+            "WITH RECURSIVE r AS (SELECT 1 AS n), s AS (SELECT n + 1 AS n FROM r) SELECT n FROM s",
+            "2",
+        ),
+    ] {
+        assert_eq!(rows(sql).await, ["n", expected], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn order_by_resolves_names_in_the_output_first() {
+    let t = "FROM VALUES (1, 30), (2, 10), (3, 20) t(a, b)";
+    for (select, expected) in [
+        (
+            "SELECT b AS a, a AS src {t} ORDER BY abs(a)",
+            ["10,2", "20,3", "30,1"],
+        ),
+        (
+            "SELECT -b AS a, a AS src {t} ORDER BY a + a, t.b",
+            ["-30,1", "-20,3", "-10,2"],
+        ),
+        (
+            "SELECT -b AS a, a AS src {t} ORDER BY abs(t.a)",
+            ["-30,1", "-10,2", "-20,3"],
+        ),
+        // The input column is not selected, and its name is an alias.
+        (
+            "SELECT -b AS a, 0 AS z {t} ORDER BY abs(t.a)",
+            ["-30,0", "-10,0", "-20,0"],
+        ),
+        (
+            "SELECT DISTINCT b AS a, a AS src {t} ORDER BY abs(a)",
+            ["10,2", "20,3", "30,1"],
+        ),
+        (
+            "SELECT b AS a, a AS src {t} SORT BY abs(a)",
+            ["10,2", "20,3", "30,1"],
+        ),
+        (
+            "SELECT -b AS a, count(*) AS c {t} GROUP BY b ORDER BY abs(a)",
+            ["-10,1", "-20,1", "-30,1"],
+        ),
+        (
+            "SELECT a, sum(b) AS b {t} GROUP BY a ORDER BY abs(b)",
+            ["2,10", "3,20", "1,30"],
+        ),
+        (
+            "SELECT a, sum(b) AS b {t} GROUP BY a ORDER BY sum(b)",
+            ["2,10", "3,20", "1,30"],
+        ),
+        (
+            "SELECT b AS a, row_number() OVER (ORDER BY a) AS r {t} ORDER BY -int(r)",
+            ["20,3", "10,2", "30,1"],
+        ),
+        (
+            "SELECT -a AS a, b {t} ORDER BY named_struct('x', a).x",
+            ["-3,20", "-2,10", "-1,30"],
+        ),
+        // Input columns without a qualifier.
+        (
+            "SELECT b AS a, a AS src FROM (SELECT * {t}) ORDER BY abs(a)",
+            ["10,2", "20,3", "30,1"],
+        ),
+        (
+            "SELECT b AS a, a AS src FROM (SELECT * {t}) ORDER BY a",
+            ["10,2", "20,3", "30,1"],
+        ),
+        (
+            "(SELECT b AS a, a AS src FROM (SELECT * {t})) ORDER BY abs(a)",
+            ["10,2", "20,3", "30,1"],
+        ),
+        (
+            "FROM (SELECT * {t}) |> SELECT b AS a, a AS src |> ORDER BY a",
+            ["10,2", "20,3", "30,1"],
+        ),
+    ] {
+        let sql = select.replace("{t}", t);
+        assert_eq!(rows(&sql).await[1..], expected, "{sql}");
+    }
+    // A field of a selected struct comes before a column of the input.
+    for (select, expected) in [
+        (
+            "SELECT named_struct('a', -a) AS t {t} ORDER BY t.a",
+            ["{a: -3}", "{a: -2}", "{a: -1}"],
+        ),
+        ("SELECT b AS t {t} ORDER BY t.a", ["30", "10", "20"]),
+    ] {
+        let sql = select.replace("{t}", t);
+        assert_eq!(rows(&sql).await[1..], expected, "{sql}");
+    }
+    let err =
+        error("SELECT a AS k, b AS K FROM VALUES (1, 2), (2, 1) t(a, b) ORDER BY K")
+            .await;
+    assert!(err.contains("ambiguous"), "{err}");
+    // Only `l.id` is selected.
+    let joined = "SELECT l.id, r.v FROM (SELECT 1 AS id) l, (SELECT 2 AS id, 3 AS v) r ORDER BY id";
+    assert_eq!(rows(joined).await, ["id,v", "1,3"]);
+    let key = "SELECT k, l.k FROM (SELECT 1 AS k) l JOIN (SELECT 1 AS k) r USING (k) ORDER BY k";
+    assert_eq!(rows(key).await, ["k,k", "1,1"]);
+}
+
+#[tokio::test]
+async fn order_by_does_not_evaluate_the_output_again() {
+    let sorted = rows("SELECT rand() AS x FROM range(200) ORDER BY x + 1").await;
+    let xs: Vec<f64> = sorted[1..].iter().map(|x| x.parse().unwrap()).collect();
+    assert!(xs.is_sorted(), "{xs:?}");
+    // The second of two equal expressions. DataFusion's physical plan takes
+    // the first one, so this checks the logical plan.
+    let df = context()
+        .await
+        .spark_sql("SELECT rand() AS x, rand() AS y FROM range(200) ORDER BY y")
+        .await
+        .unwrap();
+    let plan = df.logical_plan().to_string();
+    assert!(plan.starts_with("Sort: y ASC"), "{plan}");
+}
+
+#[tokio::test]
+async fn row_in_list_evaluates_the_left_row_once() {
+    for list in [
+        "(true, 0), (false, 0)",
+        "(true, 0), (false, 0), (true, 1), (false, 1)",
+    ] {
+        let sql = format!(
+            "SELECT count(*) AS n FROM range(1000) WHERE (rand() < 0.5D, 0) NOT IN ({list})"
+        );
+        assert_eq!(rows(&sql).await, ["n", "0"], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn row_in_list_has_one_type_per_field() {
+    for (predicate, expected) in [
+        (
+            "(1, 9007199254740993BD) IN ((1, 9007199254740992BD), (1, 0D))",
+            "true",
+        ),
+        (
+            "(1, 9007199254740993BD) IN ((1, 9007199254740992BD))",
+            "false",
+        ),
+        (
+            "((1, 9007199254740993BD)) IN (((1, 9007199254740992BD)), (1, 0D))",
+            "true",
+        ),
+        ("(1, (1e-20, 2)) IN ((1, (0.0, 2)))", "false"),
+        ("(1, (1e-20, 2)) IN ((1, (1e-20, 2)))", "true"),
+        ("(1, '1') IN ((1, 1))", "true"),
+        ("(1 AS x, 2 AS y) IN ((1, 2))", "true"),
+        ("(1, 2L) IN ((1L, 2))", "true"),
+        ("(1, 2) IN ((NULL, 2), (1, 2.0))", "true"),
+    ] {
+        assert_eq!(
+            rows(&format!("SELECT {predicate} AS hit")).await,
+            ["hit", expected],
+            "{predicate}"
+        );
+    }
+    // Null fields of columns, with short and long lists.
+    for more in ["", ", (7, 'a'), (8, 'b'), (9, 'c'), (10, 'd')"] {
+        assert_eq!(
+            rows(&format!(
+                "SELECT a, (a, b) IN ((3, NULL), (NULL, 'x'){more}) AS m FROM t ORDER BY a"
+            ))
+            .await,
+            ["a,m", ",true", "1,false", "2,false", "3,true"]
+        );
+    }
+    let df = context()
+        .await
+        .spark_sql("SELECT a FROM t WHERE (a, b) IN ((?, ?))")
+        .await
+        .unwrap()
+        .with_param_values(vec![ScalarValue::from(2i32), ScalarValue::from("y")])
+        .unwrap();
+    assert_eq!(df.count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn nested_decimals_and_doubles_compare_as_doubles() {
+    assert_eq!(
+        rows(
+            "SELECT array(1e-20) IN (SELECT array(0.0)) AS a, \
+             array(0.0) IN (SELECT array(1e-20)) AS b, \
+             array(array(1e-20)) IN (SELECT array(array(0.0))) AS c"
+        )
+        .await,
+        ["a,b,c", "false,false,false"]
+    );
+    for (left, right) in [
+        ("array(1e-20)", "array(0.0)"),
+        ("array(0.0)", "array(1e-20)"),
+        (
+            "named_struct('a', 1, 'b', array(1e-20))",
+            "named_struct('a', 1, 'b', array(0.0))",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT count(*) AS n FROM (SELECT {left} AS k UNION SELECT {right} AS k) t"
+        );
+        assert_eq!(rows(&sql).await, ["n", "2"], "{sql}");
+    }
+    assert_eq!(
+        rows("SELECT map('a', 1e-20) AS k UNION ALL SELECT map('a', 0.0)")
+            .await
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn a_table_can_have_the_name_of_the_using_key() {
+    let ctx = context().await;
+    run(&ctx, "CREATE SCHEMA `中`").await;
+    run(&ctx, "CREATE TABLE `中`.__using(k INT) USING parquet").await;
+    run(&ctx, "INSERT INTO `中`.__using VALUES (1), (2)").await;
+    let result = run(
+        &ctx,
+        "SELECT * FROM `中`.__using JOIN (SELECT 1 AS k) r USING (k)",
+    )
+    .await;
+    assert_eq!(lines(&result)[3..], ["| 1 |", "+---+"]);
+}
+
+#[tokio::test]
+async fn interval_overflow_is_an_error() {
+    for sql in [
+        "SELECT INTERVAL 85070591730234615865843651857942052864 YEAR",
+        "SELECT INTERVAL 85070591730234615865843651857942052864 WEEK",
+        "SELECT INTERVAL 170141183460469231731687303715884105727 DAY",
+        "SELECT INTERVAL '170141183460469231731687303715884105727.9' MICROSECOND",
+        "SELECT INTERVAL 170141183460469231731687303715884105727 MONTH 1 MONTH",
+        "SELECT INTERVAL 1 MONTH 170141183460469231731687303715884105727 MICROSECOND",
+        "SELECT -INTERVAL '-2147483648' MONTH",
+        "SELECT -INTERVAL '-9223372036854775808' MICROSECOND",
+        "SELECT sum(a) OVER (ORDER BY CAST('2020-01-01' AS TIMESTAMP) RANGE BETWEEN \
+         INTERVAL 9223372036854775807 MICROSECOND PRECEDING AND CURRENT ROW) FROM t",
+    ] {
+        let err = error(sql).await;
+        assert!(err.contains("out of range"), "{sql}: {err}");
+    }
+    assert_eq!(
+        types("SELECT INTERVAL '-2147483648' MONTH").await,
+        [DataType::Interval(IntervalUnit::YearMonth)]
+    );
 }
 
 #[tokio::test]
@@ -1006,6 +1261,16 @@ async fn casts_written_as_functions() {
             DataType::Binary,
         ]
     );
+    // Spark counts seconds where Arrow counts microseconds.
+    for sql in [
+        "SELECT timestamp(1700000000)",
+        "SELECT timestamp(1.5)",
+        "SELECT bigint(timestamp('2020-01-01'))",
+        "SELECT double(timestamp('2020-01-01'))",
+    ] {
+        let err = error(sql).await;
+        assert!(err.contains("not supported"), "{sql}: {err}");
+    }
     assert!(error("SELECT int(1, 2)").await.contains("WRONG_NUM_ARGS"));
     assert!(error("SELECT int(DISTINCT 1)").await.contains("DISTINCT"));
     // Spark has no function for the other names of types.

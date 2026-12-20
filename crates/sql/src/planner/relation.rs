@@ -187,6 +187,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         if let [single] = name.0.as_slice()
             && let Some(cte) = ctes_lookup(ctx, single)
         {
+            let Some(cte) = cte else {
+                // DataFusion runs recursive queries without Spark's limits on
+                // the number of steps and rows, so one may never end.
+                return not_impl_err!(
+                    "The recursive CTE {single} is not supported: it refers to itself"
+                );
+            };
             return LogicalPlanBuilder::from(cte.as_ref().clone())
                 .alias(TableReference::bare(normalize_name(single)))?
                 .build();
@@ -395,7 +402,8 @@ fn join_using(
     let schema = left.schema().join(right.schema())?;
     let mut conditions = vec![];
     let mut projection = vec![];
-    let mut earlier_keys = vec![];
+    let mut replaced = vec![];
+    let left_only = matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
     for name in names {
         let (left_qualifier, left_field) = using_column(left.schema(), name)?;
         let (right_qualifier, right_field) = using_column(right.schema(), name)?;
@@ -407,7 +415,13 @@ fn join_using(
             right_key.clone(),
             &schema,
         ));
-        earlier_keys.extend(
+        if left_only {
+            // Only the left side is visible, so its key keeps its name.
+            replaced.push(left_key.clone());
+            projection.push(left_key);
+            continue;
+        }
+        replaced.extend(
             [(left_qualifier, &left_key), (right_qualifier, &right_key)]
                 .into_iter()
                 .filter(|(q, _)| q.is_none_or(is_internal))
@@ -431,16 +445,14 @@ fn join_using(
     let joined = LogicalPlanBuilder::from(left)
         .join_on(right, join_type, conditions)?
         .build()?;
-    if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
-        return Ok(joined);
-    }
-    // The key of an earlier join is replaced by the key of this one.
+    // The key of an earlier join is replaced by the key of this one, and the
+    // keys of a semi or anti join are already first.
     projection.extend(
         joined
             .schema()
             .iter()
             .map(|(q, f)| column_expr(q, f))
-            .filter(|column| !earlier_keys.contains(column)),
+            .filter(|column| !replaced.contains(column)),
     );
     LogicalPlanBuilder::from(joined)
         .project(projection)?
@@ -461,12 +473,15 @@ fn using_column<'s>(schema: &'s DFSchema, name: &str) -> Result<QualifiedField<'
     }
 }
 
-fn ctes_lookup(ctx: &PlannerContext, name: &ast::Ident) -> Option<Arc<LogicalPlan>> {
-    ctx.ctes.get(&normalize_name(name)).cloned().or_else(|| {
+fn ctes_lookup<'c>(
+    ctx: &'c PlannerContext,
+    name: &ast::Ident,
+) -> Option<&'c Option<Arc<LogicalPlan>>> {
+    ctx.ctes.get(&normalize_name(name)).or_else(|| {
         ctx.ctes
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&name.value))
-            .map(|(_, v)| Arc::clone(v))
+            .map(|(_, v)| v)
     })
 }
 

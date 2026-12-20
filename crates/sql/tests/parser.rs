@@ -428,21 +428,67 @@ fn nested_explains_are_limited() {
     assert!(err.message.contains("nested too deeply"), "{err}");
 }
 
+/// Counts the `?` parameters that the parser visits.
+#[derive(Debug, Default)]
+struct Visits(AtomicUsize);
+
+impl ParserExtension for Visits {
+    fn parse_prefix(&self, p: &mut Parser<'_>) -> PResult<Option<Expr>> {
+        if p.peek().kind == TokenKind::Placeholder {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn nested_grouping_sets_are_limited() {
+    let nested = |levels: usize| {
+        format!(
+            "SELECT 1 GROUP BY {}(1){}",
+            "GROUPING SETS (".repeat(levels),
+            ")".repeat(levels)
+        )
+    };
+    let err = parse_sql(&nested(1001)).unwrap_err();
+    assert!(err.message.contains("nested too deeply"), "{err}");
+    let parse = |levels: usize, depth: usize, height: usize| {
+        Parser::new(&nested(levels))
+            .unwrap()
+            .with_max_depth(depth)
+            .with_max_tree_height(height)
+            .parse_statements()
+    };
+    parse(4, 20, 20).unwrap();
+    assert!(parse(4, 3, 20).is_err());
+    assert!(parse(4, 20, 3).is_err());
+}
+
+#[test]
+fn grouping_sets_parse_expressions_once() {
+    let mut sql = "SELECT ?".to_string();
+    for _ in 0..14 {
+        sql = format!("SELECT 1 GROUP BY GROUPING SETS ((1 + ({sql})) + 1)");
+    }
+    let visits = Arc::new(Visits::default());
+    let extensions: Vec<Arc<dyn ParserExtension>> =
+        vec![Arc::clone(&visits) as Arc<dyn ParserExtension>];
+    parse_sql_with(&sql, &extensions).unwrap();
+    assert_eq!(visits.0.load(Ordering::Relaxed), 1);
+
+    canonical(
+        "SELECT 1 FROM t GROUP BY GROUPING SETS ((a + b) * 2, (a, b), (), (c))",
+        "SELECT 1 FROM t GROUP BY GROUPING SETS (((a + b) * 2), (a, b), (), (c))",
+    );
+    roundtrip("SELECT 1 FROM t GROUP BY GROUPING SETS ((a, b) IS NULL, ((a), b))");
+    roundtrip("SELECT 1 FROM t GROUP BY ROLLUP ((a + b) * 2 > 1 AND c, (a, b))");
+    roundtrip(
+        "SELECT 1 FROM t GROUP BY GROUPING SETS ((a AS x, b AS y).x, ((SELECT 1), a))",
+    );
+}
+
 #[test]
 fn calls_with_special_syntax_parse_arguments_once() {
-    /// Counts the `?` parameters that the parser visits.
-    #[derive(Debug, Default)]
-    struct Visits(AtomicUsize);
-
-    impl ParserExtension for Visits {
-        fn parse_prefix(&self, p: &mut Parser<'_>) -> PResult<Option<Expr>> {
-            if p.peek().kind == TokenKind::Placeholder {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(None)
-        }
-    }
-
     for (open, close) in [
         ("trim(", ")"),
         ("substring(", ", 1, 3)"),
@@ -461,7 +507,7 @@ fn calls_with_special_syntax_parse_arguments_once() {
         assert!(!tree.contains("Positional(2)"), "{open}");
     }
 
-    // A grouping expression that starts with a parenthesis is read twice.
+    // A grouping expression that starts with a parenthesis.
     let tree = format!(
         "{:?}",
         parse_sql("SELECT 1 FROM t GROUP BY GROUPING SETS ((? + 1) * 2), a = ?").unwrap()

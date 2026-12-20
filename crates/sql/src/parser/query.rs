@@ -404,7 +404,9 @@ impl Parser<'_> {
                 if p.at_any_keyword(&["ROLLUP", "CUBE"]) && p.peek_nth(1).is_op("(")
                     || p.at_keywords(&["GROUPING", "SETS"])
                 {
-                    Ok(GroupingSetsElement::Nested(p.parse_group_by_item()?))
+                    Ok(GroupingSetsElement::Nested(
+                        p.nested(Parser::parse_group_by_item)?,
+                    ))
                 } else {
                     Ok(GroupingSetsElement::Set(p.parse_grouping_set()?))
                 }
@@ -416,20 +418,26 @@ impl Parser<'_> {
 
     /// Parses `(a, b)`, `()` or `a` as a set of grouping expressions.
     fn parse_grouping_set(&mut self) -> PResult<Vec<Expr>> {
-        if self.at_op("(") {
-            let start = self.position();
-            self.advance();
-            if self.eat_op(")") {
-                return Ok(vec![]);
-            }
-            let exprs = self.parse_comma_separated(Parser::parse_expr)?;
-            if self.eat_op(")") && (self.at_op(",") || self.at_op(")")) {
-                return Ok(exprs);
-            }
-            // An expression that starts with a parenthesis, like `(a + b) * 2`.
-            self.rewind(start);
+        if !self.eat_op("(") {
+            return Ok(vec![self.parse_expr()?]);
         }
-        Ok(vec![self.parse_expr()?])
+        if self.eat_op(")") {
+            return Ok(vec![]);
+        }
+        let first = self.parse_parenthesized_items()?;
+        if !self.at_op(",") && !self.at_op(")") {
+            // An expression that starts with a parenthesis, like
+            // `(a + b) * 2`. Parsing it again from the start would double the
+            // work at each level of nested queries.
+            return Ok(vec![self.parse_operators(first, 0)?]);
+        }
+        Ok(match first {
+            Expr::Nested(expr) => vec![*expr],
+            Expr::Row(items) if items.iter().all(|(_, alias)| alias.is_none()) => {
+                items.into_iter().map(|(expr, _)| expr).collect()
+            }
+            row => vec![row],
+        })
     }
 
     /// Parses relations separated by commas.

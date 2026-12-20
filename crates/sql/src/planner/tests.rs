@@ -193,8 +193,8 @@ fn order_by_defaults_to_nulls_first_ascending() {
     assert_eq!(
         plan("SELECT a FROM t ORDER BY a, b DESC"),
         "Projection: t.a\
-         \n  Sort: t.a ASC NULLS FIRST, t.b DESC NULLS LAST\
-         \n    Projection: t.a, t.b\
+         \n  Sort: t.a ASC NULLS FIRST, __sort_0 DESC NULLS LAST\
+         \n    Projection: t.a, t.b AS __sort_0\
          \n      TableScan: t"
     );
 }

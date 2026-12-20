@@ -34,7 +34,7 @@ pub(crate) type QualifiedField<'s> = (Option<&'s TableReference>, &'s FieldRef);
 /// `;"a";"b"."c";`, if it is a visible key.
 fn hidden_relations(qualifier: Option<&TableReference>) -> Option<&str> {
     qualifier
-        .filter(|q| q.table() == KEY_TABLE)
+        .filter(|q| q.table() == KEY_TABLE && is_internal(q))
         .and_then(|q| q.schema())
 }
 
@@ -53,7 +53,9 @@ pub(crate) fn key_qualifier(
     for side in [left, right] {
         match hidden_relations(side) {
             // The key of an earlier join stands for all of its relations.
-            Some(hidden) => relations.push_str(&hidden[1..]),
+            Some(hidden) => {
+                relations.push_str(hidden.strip_prefix(';').unwrap_or(hidden))
+            }
             None => {
                 if let Some(qualifier) = side {
                     relations.push_str(&quoted(qualifier));

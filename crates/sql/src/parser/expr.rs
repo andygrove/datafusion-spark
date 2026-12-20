@@ -72,7 +72,11 @@ impl Parser<'_> {
 
     /// Parses the operators that follow `left`, the expression just parsed,
     /// and bind more tightly than `min_bp`.
-    fn parse_operators(&mut self, mut left: Expr, min_bp: u8) -> PResult<Expr> {
+    pub(super) fn parse_operators(
+        &mut self,
+        mut left: Expr,
+        min_bp: u8,
+    ) -> PResult<Expr> {
         while let Some((bp, infix)) = self.infix_rule() {
             if bp <= min_bp {
                 break;
@@ -1117,6 +1121,12 @@ impl Parser<'_> {
             self.expect_op(")")?;
             return Ok(Expr::Subquery(Box::new(query)));
         }
+        self.parse_parenthesized_items()
+    }
+
+    /// Parses `a)` or `a, b AS c)`, the rest of a parenthesized expression or
+    /// a row.
+    pub(super) fn parse_parenthesized_items(&mut self) -> PResult<Expr> {
         let first = self.parse_expr()?;
         let first_alias = self.parse_row_alias()?;
         if first_alias.is_none() && self.eat_op(")") {

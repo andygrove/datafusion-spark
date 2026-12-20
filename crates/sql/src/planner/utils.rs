@@ -7,7 +7,9 @@
 //! DataFusion's SQL planner (`datafusion/sql/src/utils.rs`).
 
 use arrow::datatypes::FieldRef;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{Column, DFSchema, Result, TableReference, plan_err};
 use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::utils::{expr_as_column_expr, find_column_exprs};
@@ -167,4 +169,76 @@ pub(crate) fn output_column(expr: &Expr) -> Expr {
         }
         _ => Expr::Column(Column::from_name(expr.schema_name().to_string())),
     }
+}
+
+/// The relation of the aliases that [`select_item_ref`] makes.
+const SELECT_OUTPUT: &str = "__select_output";
+
+/// The select-list item at `index`, marked so that [`resolve_select_output`]
+/// can tell it from an equal expression over the input.
+pub(crate) fn select_item_ref(select_exprs: &[Expr], index: usize) -> Expr {
+    match &select_exprs[index] {
+        column @ Expr::Column(_) => column.clone(),
+        item => unalias(item)
+            .clone()
+            .alias_qualified(Some(SELECT_OUTPUT), index.to_string()),
+    }
+}
+
+/// The item that the unqualified `name` refers to in the output of a
+/// `SELECT`, as a [`select_item_ref`].
+pub(crate) fn select_output(select_exprs: &[Expr], name: &str) -> Result<Option<Expr>> {
+    let mut found: Option<(usize, Column)> = None;
+    for (i, item) in select_exprs.iter().enumerate() {
+        let Expr::Column(column) = output_column(item) else {
+            continue;
+        };
+        if !column.name.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let is_key = |c: &Column| c.relation.as_ref().is_some_and(is_internal);
+        match &found {
+            None => found = Some((i, column)),
+            // The same column twice, or the visible key of a `USING` join next
+            // to the key of one side.
+            Some((_, first)) if *first == column || is_key(first) => {}
+            Some(_) if is_key(&column) => found = Some((i, column)),
+            Some((_, first)) => {
+                return plan_err!(
+                    "Reference `{name}` is ambiguous, could be: {first}, {column}"
+                );
+            }
+        }
+    }
+    Ok(found.map(|(i, _)| select_item_ref(select_exprs, i)))
+}
+
+/// Replaces what the `SELECT` computes in `expr`, an expression over its
+/// input, with references to its output.
+pub(crate) fn resolve_select_output(expr: Expr, select_exprs: &[Expr]) -> Result<Expr> {
+    expr.transform_down(|nested| {
+        let index: Option<usize> = match &nested {
+            Expr::Alias(Alias { relation, name, .. })
+                if relation
+                    .as_ref()
+                    .is_some_and(|r| r.table() == SELECT_OUTPUT) =>
+            {
+                name.parse().ok()
+            }
+            // Functions may need their literal arguments to stay literals.
+            Expr::Literal(..) => None,
+            _ => select_exprs
+                .iter()
+                .position(|e| unalias(e) == &nested || e == &nested),
+        };
+        Ok(match index {
+            Some(i) => Transformed::new(
+                output_column(&select_exprs[i]),
+                true,
+                TreeNodeRecursion::Jump,
+            ),
+            None => Transformed::no(nested),
+        })
+    })
+    .data()
 }

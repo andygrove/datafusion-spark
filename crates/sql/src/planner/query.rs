@@ -13,8 +13,7 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{Field, Schema};
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, TableReference, not_impl_err, plan_err,
 };
@@ -25,14 +24,14 @@ use datafusion_expr::utils::{
     expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
 };
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, Partitioning, SortExpr, lit,
+    Expr, LogicalPlan, LogicalPlanBuilder, Partitioning, Sort, SortExpr, lit,
 };
 
 use super::expr::{as_cast, sort_expr};
 use super::using::{end_key_scope, project_visible, visible_fields};
 use super::utils::{
-    check_columns_satisfy_exprs, column_expr, output_column, rebase_expr,
-    resolve_columns, unalias,
+    check_columns_satisfy_exprs, column_expr, rebase_expr, resolve_columns,
+    resolve_select_output, select_item_ref, unalias,
 };
 use super::{PlannerContext, SparkSqlPlanner, normalize_name};
 use crate::ast::{
@@ -78,13 +77,11 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         let mut ctx = outer.clone();
         if let Some(with) = &query.with {
             for cte in &with.ctes {
-                if with.recursive
-                    && let Some(plan) = self.plan_recursive_cte(cte, &ctx)?
-                {
-                    ctx.ctes.insert(normalize_name(&cte.name), Arc::new(plan));
-                    continue;
+                let mut cte_ctx = ctx.for_derived();
+                if with.recursive {
+                    cte_ctx.ctes.insert(normalize_name(&cte.name), None);
                 }
-                let plan = self.plan_query(&cte.query, &mut ctx.for_derived())?;
+                let plan = self.plan_query(&cte.query, &mut cte_ctx)?;
                 let plan = if cte.columns.is_empty() {
                     plan
                 } else {
@@ -94,7 +91,8 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     };
                     self.apply_table_alias(plan, Some(&alias))?
                 };
-                ctx.ctes.insert(normalize_name(&cte.name), Arc::new(plan));
+                ctx.ctes
+                    .insert(normalize_name(&cte.name), Some(Arc::new(plan)));
             }
         }
         let organization = Organization::of(query);
@@ -115,7 +113,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     &mut ctx,
                 )?;
                 let plan = self.distribute(plan, &organization, &mut ctx)?;
-                sort(plan, sorts)?
+                sort(plan, sorts)
             }
         };
         let plan =
@@ -127,88 +125,6 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 self.plan_pipe_operator(plan, operator, &mut ctx)
             })?;
         end_key_scope(project_visible(plan)?)
-    }
-
-    /// Plans a CTE of `WITH RECURSIVE`, if it refers to itself: the left side
-    /// of its `UNION ALL` gives the first rows, and the right side runs on the
-    /// rows of the step before until it gives none.
-    fn plan_recursive_cte(
-        &self,
-        cte: &ast::Cte,
-        outer: &PlannerContext,
-    ) -> Result<Option<LogicalPlan>> {
-        let SetExpr::SetOperation {
-            op: SetOperator::Union,
-            quantifier,
-            left,
-            right,
-        } = &cte.query.body
-        else {
-            return Ok(None);
-        };
-        let name = normalize_name(&cte.name);
-        let mut ctx = outer.for_derived();
-        // The anchor cannot see the CTE, so a reference in it is to a table.
-        let Ok(anchor) = self.plan_set_expr(left, &mut ctx) else {
-            return Ok(None);
-        };
-        let anchor = if cte.columns.is_empty() {
-            anchor
-        } else {
-            let alias = ast::TableAlias {
-                name: None,
-                columns: cte.columns.clone(),
-            };
-            self.apply_table_alias(anchor, Some(&alias))?
-        };
-        // A later step may have nulls where the first one has none.
-        let fields: Vec<Field> = anchor
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.as_ref().clone().with_nullable(true))
-            .collect();
-        let work_table = self
-            .context
-            .create_cte_work_table(&name, Arc::new(Schema::new(fields)))?;
-        let scan = LogicalPlanBuilder::scan(
-            TableReference::bare(name.as_str()),
-            Arc::clone(&work_table),
-            None,
-        )?
-        .build()?;
-        ctx.ctes.insert(name.clone(), Arc::new(scan));
-        let step = self.plan_set_expr(right, &mut ctx)?;
-        let mut refers_to_itself = false;
-        step.apply_with_subqueries(|plan| {
-            refers_to_itself |= matches!(
-                plan,
-                LogicalPlan::TableScan(scan) if Arc::ptr_eq(&scan.source, &work_table)
-            );
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        if !refers_to_itself {
-            return Ok(None);
-        }
-        if *quantifier != SetQuantifier::All {
-            return not_impl_err!("A recursive CTE requires UNION ALL");
-        }
-        let query = &cte.query;
-        if query.with.is_some()
-            || !query.order_by.is_empty()
-            || !query.distribute_by.is_empty()
-            || query.limit.is_some()
-            || query.offset.is_some()
-            || !query.pipe_operators.is_empty()
-        {
-            return not_impl_err!(
-                "A recursive CTE cannot have WITH, ORDER BY, LIMIT or other clauses around its UNION ALL"
-            );
-        }
-        LogicalPlanBuilder::from(anchor)
-            .to_recursive_query(name, step, false)?
-            .build()
-            .map(Some)
     }
 
     pub(crate) fn plan_set_expr(
@@ -256,6 +172,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         }
         let mut ctx = outer.clone();
         ctx.aliases.clear();
+        ctx.select_output.clear();
         ctx.windows.clear();
         for window in select.windows.iter().chain(organization.windows) {
             ctx.windows
@@ -330,14 +247,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             .as_ref()
             .map(|q| self.plan_expr(q, &base_schema, &mut ctx))
             .transpose()?;
-        let mut order_by = self.plan_select_order_by(
-            organization.order_by,
-            &select_exprs,
-            &base_schema,
-            &mut ctx,
-        )?;
+        // These see the output of the `SELECT` first, then its input.
+        ctx.select_output = select_exprs.clone();
+        let mut order_by =
+            self.plan_select_order_by(organization.order_by, &base_schema, &mut ctx)?;
         let distribute_by =
             self.plan_distribute_by(organization, &base_schema, &mut ctx)?;
+        ctx.select_output.clear();
         // `CLUSTER BY x` is `DISTRIBUTE BY x SORT BY x`.
         if organization.cluster_by
             && let Some(exprs) = &distribute_by
@@ -412,29 +328,90 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         };
 
         // Projection, DISTINCT, DISTRIBUTE BY, ORDER BY
-        let mut builder = LogicalPlanBuilder::from(plan).project(select_exprs.clone())?;
+        let mut distribute_by = distribute_by
+            .map(|exprs| {
+                exprs
+                    .into_iter()
+                    .map(|e| resolve_select_output(e, &select_exprs))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let mut order_by = order_by
+            .into_iter()
+            .map(|s| {
+                let expr = resolve_select_output(s.expr.clone(), &select_exprs)?;
+                Ok(s.with_expr(expr))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut projected = LogicalPlanBuilder::from(plan.clone())
+            .project(select_exprs.clone())?
+            .build()?;
+        let output: Vec<Expr> = projected
+            .schema()
+            .iter()
+            .map(|(q, f)| column_expr(q, f))
+            .collect();
+        // Columns of the input that are not selected are added for the sort,
+        // under names that cannot clash with the output.
+        let mut missing: Vec<Column> = distribute_by
+            .iter()
+            .flatten()
+            .chain(order_by.iter().map(|s| &s.expr))
+            .flat_map(Expr::column_refs)
+            .filter(|c| !projected.schema().has_column(c))
+            .cloned()
+            .collect();
+        missing.sort();
+        missing.dedup();
+        if !missing.is_empty() {
+            if select.distinct {
+                return plan_err!(
+                    "For SELECT DISTINCT, ORDER BY expressions must appear in the select list: {}",
+                    missing[0]
+                );
+            }
+            let name = |i: usize| format!("__sort_{i}");
+            let added = missing
+                .iter()
+                .enumerate()
+                .map(|(i, c)| Expr::Column(c.clone()).alias(name(i)));
+            projected = LogicalPlanBuilder::from(plan)
+                .project(select_exprs.into_iter().chain(added))?
+                .build()?;
+            let use_added = |expr: Expr| {
+                expr.transform(|e| {
+                    let index = match &e {
+                        Expr::Column(c) => missing.iter().position(|m| m == c),
+                        _ => None,
+                    };
+                    Ok(match index {
+                        Some(i) => {
+                            Transformed::yes(Expr::Column(Column::from_name(name(i))))
+                        }
+                        None => Transformed::no(e),
+                    })
+                })
+                .data()
+            };
+            for expr in distribute_by.iter_mut().flatten() {
+                *expr = use_added(std::mem::take(expr))?;
+            }
+            for sort in &mut order_by {
+                sort.expr = use_added(std::mem::take(&mut sort.expr))?;
+            }
+        }
+        let mut builder = LogicalPlanBuilder::from(projected);
         if select.distinct {
             builder = builder.distinct()?;
         }
-        let plan = builder.build()?;
-        let plan = match distribute_by {
-            Some(exprs) => LogicalPlanBuilder::from(plan)
-                .repartition(Partitioning::DistributeBy(exprs))?
-                .build()?,
-            None => plan,
-        };
-        let order_by = order_by
-            .into_iter()
-            .map(|s| {
-                let expr = select_exprs
-                    .iter()
-                    .find(|e| unalias(e) == &s.expr || *e == &s.expr)
-                    .map(output_column)
-                    .unwrap_or(s.expr.clone());
-                s.with_expr(expr)
-            })
-            .collect();
-        end_key_scope(sort(plan, order_by)?)
+        if let Some(exprs) = distribute_by {
+            builder = builder.repartition(Partitioning::DistributeBy(exprs))?;
+        }
+        let mut plan = sort(builder.build()?, order_by);
+        if !missing.is_empty() {
+            plan = LogicalPlanBuilder::from(plan).project(output)?.build()?;
+        }
+        end_key_scope(plan)
     }
 
     /// Plans the select list against `plan`, expanding wildcards.
@@ -646,12 +623,11 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         Ok(planned)
     }
 
-    /// `ORDER BY` items for a `SELECT`: ordinals and select aliases refer to
+    /// `ORDER BY` items for a `SELECT`: ordinals and unqualified names refer to
     /// the select list, which takes precedence over input columns.
     fn plan_select_order_by(
         &self,
         items: &[OrderByExpr],
-        select_exprs: &[Expr],
         schema: &DFSchema,
         ctx: &mut PlannerContext,
     ) -> Result<Vec<SortExpr>> {
@@ -659,13 +635,9 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             .iter()
             .map(|item| {
                 if let Some(position) = ordinal(&item.expr) {
-                    let selected = select_item_at(select_exprs, position, "ORDER BY")?;
-                    return Ok(sort_expr(selected.clone(), item));
-                }
-                if let ast::Expr::Identifier(ident) = &item.expr
-                    && let Some(aliased) = ctx.aliases.get(&ident.value.to_lowercase())
-                {
-                    return Ok(sort_expr(aliased.clone(), item));
+                    select_item_at(&ctx.select_output, position, "ORDER BY")?;
+                    let selected = select_item_ref(&ctx.select_output, position - 1);
+                    return Ok(sort_expr(selected, item));
                 }
                 let expr = self.plan_expr(&item.expr, schema, ctx)?;
                 Ok(sort_expr(expr, item))
@@ -912,7 +884,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             }
             PipeOperator::OrderBy(items) => {
                 let sorts = self.plan_sort_exprs(items, &schema, ctx)?;
-                sort(plan, sorts)
+                Ok(sort(plan, sorts))
             }
             PipeOperator::Aggregate {
                 aggregates,
@@ -976,11 +948,19 @@ fn set_operation(
     }
 }
 
-fn sort(plan: LogicalPlan, sorts: Vec<SortExpr>) -> Result<LogicalPlan> {
+/// Sorts `plan` by expressions over its output.
+///
+/// `LogicalPlanBuilder::sort` would resolve the columns again, and take an
+/// output column for the input column of the same name.
+fn sort(plan: LogicalPlan, sorts: Vec<SortExpr>) -> LogicalPlan {
     if sorts.is_empty() {
-        return Ok(plan);
+        return plan;
     }
-    LogicalPlanBuilder::from(plan).sort(sorts)?.build()
+    LogicalPlan::Sort(Sort {
+        expr: sorts,
+        input: Arc::new(plan),
+        fetch: None,
+    })
 }
 
 /// The name of `NOT (name)`, if `negated`.
