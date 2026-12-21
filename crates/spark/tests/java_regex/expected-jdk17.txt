@@ -1890,6 +1890,938 @@ o: 3-7
 p: \Bé
 i: café
 o: 3-4
+## counted repeat parsing
+p: a{2,2
+e: Unclosed counted closure
+p: a{2,2x
+e: Unclosed counted closure
+i: aax
+p: a*{2,2x
+e: Unclosed counted closure
+p: a{2,2}
+i: aaa
+o: 0-2
+p: a{2, 2 }
+e: Unclosed counted closure
+i: aaa
+p: (?x)a{2, 2 }
+i: aaa
+o: 0-2
+p: k*{3}+
+i: kkk
+o: 0-3 3-3
+p: a?{1}?
+i: a
+o: 0-1 1-1
+p: a*{3}?
+i: aa
+o: 0-2 2-2
+p: a*?{3}+
+i: aa
+o: 0-0 1-1 2-2
+p: a*{3}{2}+
+i: a
+o: 0-1 1-1
+p: a{2}+{3}?
+i: aa
+o: 0-2
+p: a*{3}*
+e: Dangling meta character '*'
+p: a*{3}++
+e: Dangling meta character '+'
+p: a*{3}?+
+e: Dangling meta character '+'
+## zero-width repeats
+p: (){0}
+i:
+o: 0-0,_
+p: \p{Alpha}(){0}
+i: e
+o: 0-1,_
+p: ()*
+i:
+o: 0-0,_
+p: ()?
+i:
+o: 0-0,0-0
+p: ()+
+i:
+o: 0-0,0-0
+p: (){0,}
+i:
+o: 0-0,_
+p: (){1,}
+i:
+o: 0-0,0-0
+p: (){0,2}
+i:
+o: 0-0,_
+p: (){1,2}
+i:
+o: 0-0,0-0
+p: ()??
+i:
+o: 0-0,_
+p: ()*?
+i:
+o: 0-0,_
+p: ()+?
+i:
+o: 0-0,0-0
+p: (?<n>)*
+i:
+o: 0-0,_
+p: (?:())*
+i:
+o: 0-0,0-0
+p: (?:(){0})
+i:
+o: 0-0,_
+p: (()){0,1}
+i:
+o: 0-0,0-0,0-0
+p: ((?=(a))){0,1}
+i: a
+o: 0-0,0-0,0-1 1-1,_,_
+p: ((?=(a)))*
+i: a
+o: 0-0,_,0-1 1-1,_,_
+p: (?=(a))*
+i: a
+o: 0-0,0-1 1-1,_
+p: (?=(a))?
+i: a
+o: 0-0,0-1 1-1,_
+p: (?=(a)){0}
+i: a
+o: 0-0,_ 1-1,_
+p: (?=(a))??
+i: a
+o: 0-0,_ 1-1,_
+p: (\b)*
+i: a
+o: 0-0,_ 1-1,_
+## line breaks under repeats
+p: \R{2,}
+i: a\r\nb
+o: NONE
+p: (?:\R){2,}
+i: a\r\nb
+o: NONE
+p: (\R){2,}
+i: a\r\nb
+o: NONE
+p: (?:\R|x){2,}
+i: a\r\nb
+o: 1-3
+p: \R{2}
+i: \r\n
+o: NONE
+p: \R?\n
+i: \r\n
+o: 1-2
+p: \R??\n
+i: \r\n
+o: 1-2
+p: \R*\n
+i: \r\n
+o: 1-2
+p: \R+\n
+i: \r\n\r\n
+o: NONE
+p: \R++
+i: \r\n
+o: 0-2
+p: \R\R
+i: a\r\nb
+o: 1-3
+p: (?:\R\n){1}
+i: \r\n
+o: 0-2
+p: (?:\R\n)+
+i: \r\n
+o: 0-2
+p: (?:x\R)+\n
+i: x\r\n
+o: NONE
+p: (x\R)+\n
+i: x\r\n
+o: NONE
+p: (?:x\R){1}\n
+i: x\r\n
+o: NONE
+p: (?:x\R)?\n
+i: x\r\n
+o: 0-3
+p: (?:x\R)+?\n
+i: x\r\n
+o: NONE
+p: (?:\R)?\n
+i: \r\n
+o: 0-2
+p: (\R)?\n
+i: \r\n
+o: 0-2,0-1
+p: (?:x\R|y)+\n
+i: x\r\n
+o: 0-3
+p: (?:x(?:\R|y))+\n
+i: x\r\n
+o: 0-3
+p: (?:\Rz|\R)+\n
+i: \r\n
+o: 0-2
+p: (?:x\R\n)+
+i: x\r\n
+o: 0-3
+p: \R{1}\n
+i: \r\n
+o: NONE
+## U and u flags
+p: (?iu)(?-U)k
+i: \u{212A}
+o: NONE
+p: (?iU)(?-u)k
+i: \u{212A}
+o: NONE
+p: (?iU)(?-u)é
+i: É
+o: NONE
+p: (?iU)k
+i: \u{212A}
+o: 0-1
+p: (?iUu)(?-U)k
+i: \u{212A}
+o: NONE
+p: (?U)(?-u)\w
+i: é
+o: 0-1
+p: (?iU)(?-u)[a-z]
+i: \u{212A}
+o: NONE
+p: (?iU)(?-u)(a)\1
+i: aA
+o: 0-2,0-1
+p: (?iU)(?-u)(é)\1
+i: éÉ
+o: NONE
+p: (?iU)(é)\1
+i: éÉ
+o: 0-2,0-1
+## case-insensitive ranges
+p: (?iu)[\x{100}-\x{17F}]
+i: sS\u{17F}
+o: 2-3
+p: (?iu)[^\x{100}-\x{17F}]
+i: sS\u{17F}a
+o: 0-1 1-2 3-4
+p: (?iu)[A-Z]
+i: \u{212A}\u{130}\u{17F}\u{131}k
+o: 2-3 3-4 4-5
+p: (?iu)[a-z]
+i: \u{212A}\u{130}\u{17F}\u{131}K
+o: 0-1 1-2 2-3 3-4 4-5
+p: (?iu)[K-K]
+i: \u{212A}kK
+o: 1-2 2-3
+p: (?iu)[K]
+i: \u{212A}kK
+o: 0-1 1-2 2-3
+p: (?iu)[\x{DF}-\x{DF}]
+i: \u{1E9E}\u{DF}
+o: 0-1 1-2
+p: (?iu)[\x{DF}]
+i: \u{1E9E}\u{DF}
+o: 1-2
+p: (?iu)[\x{3A0}-\x{3A9}]
+i: \u{3C0}\u{3C9}\u{2126}\u{3D6}
+o: 0-1 1-2 3-4
+p: (?i)[A-Z]
+i: \u{212A}\u{17F}k
+o: 2-3
+p: (?iu)[\x{10400}-\x{10410}]
+i: \u{10428}\u{10438}\u{10400}
+o: 0-2 2-4 4-6
+## case-insensitive properties
+p: (?i)\p{Lu}
+i: é\u{DF}\u{131}\u{2C5}1
+o: 0-1 1-2 2-3
+p: (?iu)\p{Lu}
+i: é\u{DF}\u{131}\u{2C5}1
+o: 0-1 1-2 2-3
+p: (?i)\p{IsLu}
+i: é\u{2C5}
+o: 0-1
+p: (?i)\p{gc=Lu}
+i: é\u{2C5}
+o: 0-1
+p: (?i)\p{Ll}
+i: É\u{2C5}
+o: 0-1
+p: (?i)\p{Lt}
+i: Aa
+o: 0-1 1-2
+p: (?i)\P{Lu}
+i: é\u{2C5}1
+o: 1-2 2-3
+p: (?i)[^\p{Lu}]
+i: é\u{2C5}1
+o: 1-2 2-3
+p: (?i)\p{LC}
+i: é
+o: 0-1
+p: (?i)\p{L}
+i: é\u{345}
+o: 0-1
+p: (?iu)\p{L}
+i: é\u{345}
+o: 0-1
+p: (?i)\p{Lower}
+i: AaÉé\u{212A}
+o: 0-1 1-2
+p: (?iu)\p{Lower}
+i: AaÉé\u{212A}
+o: 0-1 1-2
+p: (?iu)\p{Upper}
+i: AaÉé\u{212A}
+o: 0-1 1-2
+p: (?iU)\p{Lower}
+i: AaÉé\u{2C5}\u{2170}
+o: 0-1 1-2 2-3 3-4 5-6
+p: (?iU)\p{Upper}
+i: AaÉé\u{2C5}\u{2170}
+o: 0-1 1-2 2-3 3-4 5-6
+p: (?i)\p{IsLower}
+i: AaÉé\u{2C5}
+o: 0-1 1-2 2-3 3-4
+p: (?i)\p{IsLowercase}
+i: AaÉé\u{2C5}\u{2170}\u{2160}
+o: 0-1 1-2 2-3 3-4 5-6 6-7
+p: (?i)\p{IsUppercase}
+i: aé\u{2C5}\u{2170}
+o: 0-1 1-2 3-4
+p: (?i)\p{IsTitlecase}
+i: Aa\u{2C5}
+o: 0-1 1-2
+p: (?i)\p{javaLowerCase}
+i: A\u{2C5}
+o: 0-1
+p: (?i)\p{javaUpperCase}
+i: a\u{2C5}
+o: 0-1
+p: (?i)\p{javaTitleCase}
+i: Aa
+o: 0-1 1-2
+p: (?i)\p{Alpha}
+i: \u{212A}
+o: NONE
+p: (?iu)\p{Alpha}
+i: \u{212A}\u{17F}
+o: NONE
+p: (?iu)\p{ASCII}
+i: \u{212A}\u{17F}
+o: NONE
+p: (?iu)\p{InGreek}
+i: \u{2126}
+o: NONE
+p: (?iu)\p{IsGreek}
+i: \u{2126}
+o: 0-1
+p: (?iu)\p{InLatin_1_Supplement}
+i: \u{178}\u{FF}
+o: 1-2
+p: (?i)\p{IsAlphabetic}
+i: \u{212A}
+o: 0-1
+p: (?i)[\p{Lu}x]
+i: éX
+o: 0-1 1-2
+p: (?i)[\p{Lu}&&\p{IsLatin}]
+i: éδ
+o: 0-1
+p: (?i)\p{L1}
+i: \u{178}
+o: NONE
+## supplementary backreferences
+p: (?iu)(\x{10400})\1
+i: \u{10400}\u{10428} 
+o: NONE
+i: \u{10400}\u{10400}
+o: THROWS java.lang.StringIndexOutOfBoundsException
+p: (?iu)\x{10400}
+i: \u{10428}
+o: 0-2
+p: (?iu)(\x{1E900})\1
+i: \u{1E900}\u{1E922} 
+o: NONE
+## surrogates in classes
+p: [\uD800-\uDFFF]
+i: -a
+o: NONE
+p: [^\uD800-\uDFFF]
+i: -
+o: 0-1
+p: [\uD800-\uDBFF][\uDC00-\uDFFF]
+i: --
+o: NONE
+p: [\^@-\uDFFF]
+i: ^@A
+o: 0-1 1-2 2-3
+p: [a-\uD800]
+i: b
+o: 0-1
+p: [\uD800]
+i: \u{D7FF}
+o: NONE
+p: \uD800
+i: a
+o: NONE
+p: [😀]
+i: \u{1F600}
+o: 0-2
+## previous match end after an empty match
+p: \G
+i: ab
+o: 0-0
+p: \G\w*
+i: ab cd
+o: 0-2 2-2
+p: \G|a
+i: ba
+o: 0-0 1-2 2-2
+p: \Ga|b
+i: aabab
+o: 0-1 1-2 2-3 3-4 4-5
+p: a*\G
+i: aab
+o: 0-0
+p: (?:\G\w)*
+i: ab cd
+o: 0-1 1-2 2-2 3-3 4-4 5-5
+## quotes in classes
+p: [\Qa\E-c]
+i: b-
+o: 0-1
+p: [a-\Qc\E]
+i: b-
+o: 0-1
+p: [\Qa-c\E]
+i: b-
+o: 1-2
+p: [\Q\E]
+e: Unclosed character class
+p: [\Q\E]]
+i: ]
+o: 0-1
+p: [a\Q\E-c]
+i: b-
+o: 0-1
+p: [a-\Q\Ec]
+i: b-
+o: 0-1
+p: [\Qab\E-c]
+i: ab-c
+o: 0-1 1-2 3-4
+p: [a-\Qcd\E]
+i: bd-
+o: 0-1 1-2
+p: [a-\Qcde\Ex]
+i: bdex-
+o: 0-1 1-2 2-3 3-4
+p: [\Qa\E&&a]
+i: a
+o: 0-1
+p: [\Q&&\E]
+i: &
+o: 0-1
+p: [a\Q&&\E]
+i: &a
+o: 0-1 1-2
+p: [\Q[\E]
+i: [
+o: 0-1
+p: [\Q^\Ea]
+i: ^a
+o: 0-1 1-2
+p: [^\Q^\Ea]
+i: ^ab
+o: 2-3
+p: [\Q]\E]
+i: ]
+o: 0-1
+p: [a\Q]\E
+e: Unclosed character class
+p: (?x)[\Qa b\E]
+i: ab 
+o: 0-1 1-2 2-3
+p: [\Qa\\E]
+i: a\\
+o: 0-1 1-2
+p: [\Qa
+e: Unclosed character class
+p: [\Qa]
+e: Unclosed character class
+i: a]
+p: (?i)[\QA\E-C]
+i: b
+o: 0-1
+## lookbehind captures
+p: (?<=(a{1,3}))b
+i: aaab
+o: 3-4,2-3
+p: (?<=(aa|a))b
+i: aab
+o: 2-3,1-2
+p: (?<=(a*))b
+i: aab
+o: 2-3,2-2
+p: (?<=(b|ab))\1
+i: abab
+o: NONE
+p: (?<=|())\1\P{L}
+i: ,
+o: NONE
+p: (?=(a|ab))\1c
+i: abc
+o: NONE
+## negative lookaround captures
+p: (?!(a))
+i: a
+o: 1-1,0-1
+p: (?<!(a))b
+i: ab b
+o: 3-4,0-1
+## trailing intersections
+p: [?\d&&]
+i: ?5
+o: 1-2
+p: [.\w&&]
+i: .a
+o: 1-2
+p: [ab&&]
+i: ab
+o: 0-1 1-2
+p: [a\d&&]
+i: a5
+o: 1-2
+p: [\d\p{L}&&]
+i: x5
+o: 0-1
+p: [\da-c&&]
+i: b5
+o: 0-1
+p: [\d[a]&&]
+i: a5
+o: 0-1
+p: [\d&&]
+i: 5
+o: 0-1
+p: [\d$&&]
+i: $5
+o: THROWS java.lang.NullPointerException
+## lookbehind maximum length
+p: (?<=(?:a|bc){1,3})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(a|bc){1,3})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a|bc){1})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a|bc)?)x
+i: bcx ax
+o: 2-3 5-6
+p: (?<=(?:ab){1,3})x
+i: ababx
+o: 4-5
+p: (?<=(?:a|b){1,3})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a|bc)(?:a|bc))x
+i: abcx
+o: 3-4
+p: (?<=(?:a+){1,3})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a{1,2}){1,3})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=a{1,2}{1,3})x
+i: aax
+o: 2-3
+p: (?<=(?:a{1,2}b){1,3})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:ab?){2})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:ab?)?)x
+i: ax
+o: 1-2
+p: (?<=(abc)*)x
+i: abcx
+o: 3-4,_
+p: (?<=(ab)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:abc)*)x
+i: abcx
+o: 3-4
+p: (?<=(?:ab)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(a)*)x
+i: aax
+o: 2-3,_
+p: (?<=( \Z)*)x
+i: x
+o: 0-1,_
+p: (?<=(\Z)*)x
+i: x
+o: 0-1,_
+p: (?<=(a\Z)*)x
+i: x
+o: 0-1,_
+p: (?<=(abcd)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(abcde)*)x
+i: x
+o: 0-1,_
+p: (?<=(a.c)*)x
+i: x
+o: 0-1,_
+p: (?<=(a[bc]d)*)x
+i: abdx
+o: 3-4,_
+p: (?<=(a|b)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:abc|def)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:abc)+)x
+i: abcx
+o: 3-4
+p: (?<=(?:ab)+)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:abc){2,})x
+i: abcabcx
+o: 6-7
+p: (?<=(?:ab){2,})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=a(?:bc)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=a(?:bcd)*)x
+i: abcdx
+o: 4-5
+p: (?<=\R*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:\R)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=\R{2})x
+i: \r\n\nx
+o: 3-4
+p: (?<=(?:\R){2})x
+i: \n\nx
+o: 2-3
+p: (?<=\R{1,2})x
+i: \nx
+o: 1-2
+p: (?<=(?:\R)?)x
+i: x
+o: 0-1
+p: (?<=(?:(abc))*)x
+i: x
+o: 0-1,_
+p: (?<=(?:abc)*?)x
+i: x
+o: 0-1
+p: (?<=(?:abc)*+)x
+i: x
+o: 0-1
+p: (?<=(?>ab)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?>abc)*)x
+i: x
+o: 0-1
+p: (?<=(?:\x{1F600}b)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:\x{1F600}\x{1F600}\x{1F600})*)x
+i: x
+o: 0-1
+p: (?<=ab(?:c)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=ab(c)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=ab[c]*)x
+i: abccx
+o: 4-5
+p: (?<=abc*)x
+i: abx
+o: 2-3
+p: (?<=a*(?:b)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:bcd)*a*)x
+i: x
+o: NONE
+p: (?<=a*b*)x
+i: abx
+o: NONE
+p: (?<=(?:a)*(?:b)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a)*b)x
+i: abx
+o: 2-3
+p: (?<=(?:a)*bc(?:d){2})x
+i: abcddx
+o: 5-6
+p: (?<=(?:abc)*(?:abc)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:ab){1073741823})x
+i: x
+o: NONE
+p: (?<=(?:ab){1073741824})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:abc){715827882})x
+i: x
+o: NONE
+p: (?<=(?:abc){715827883})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:abc){0,715827883})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a{2}){1,3})x
+i: aax
+o: 2-3
+p: (?<=(?:a{2})*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a{3})*)x
+i: x
+o: 0-1
+p: (?<=(?:a|a){2})x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a(?:b|c))*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a(?:bc)?)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:(?:abc)?)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:(?:abc){2}a)*)x
+i: x
+o: 0-1
+p: (?<=(?:(?:abc)*a)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:a|bcd)(?:abc)*)x
+i: ax
+o: 1-2
+p: (?<=xyz(?:abc)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:abcd)?(?:abc)*)x
+i: x
+o: NONE
+p: (?<=(?:ab)?(?:c)*)x
+i: x
+o: NONE
+p: (?<=(?:a|b)(?:c)*)x
+i: ax
+o: 1-2
+p: (?<=(?:a|b)c(?:d)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=a?(?:b)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=ab?(?:abc)*)x
+i: ax
+o: 1-2
+p: (?<=ab?(?:c)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=ab|xyz(?:abc)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=ab|cd(?:abc)*)x
+i: abx
+o: 2-3
+p: (?<=(?:ab|c){0,1})x
+i: abx
+o: 2-3
+p: (?<=(?:a|bc)+)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:ab){1}(?:b)*)x
+e: Look-behind group does not have an obvious maximum length
+p: (?<=(?:ab){1073741823}(?:c){1})x
+i: x
+o: NONE
+## comments mode inside constructs
+p: (?x)( ?:a)
+i: a
+o: 0-1
+p: (?x)(? i)a
+i: A
+o: 0-1
+p: (?x)(?i -x) a
+i: a a
+o: 1-3
+p: (?x)(?< a>x)\k<a>
+i: xx
+o: 0-2,0-1
+p: (?x)(?<a >x)
+i: x
+o: 0-1,0-1
+p: (?x)(?<a b>x)\k<ab>
+i: xx
+o: 0-2,0-1
+p: (?x)(? <a>x)
+e: Unknown inline modifier
+p: (?x)(? :a)
+i: a
+o: 0-1
+p: (?x)(?< =a)x
+i: ax
+o: 1-2
+p: (?x)(?< !a)x
+i: ax bx
+o: 4-5
+p: (?x)(?<= a)x
+i: ax
+o: 1-2
+p: (?x)\x 41
+i: A
+o: 0-1
+p: (?x)\x4 1
+i: A
+o: 0-1
+p: (?x)\x{ 41}
+i: A
+o: 0-1
+p: (?x)\x{4 1}
+i: A
+o: 0-1
+p: (?x)\x {41}
+i: A
+o: 0-1
+p: (?x)\x{41 }
+i: A
+o: 0-1
+p: (?x)\u 0041
+i: A
+o: 0-1
+p: (?x)\u00 41
+i: A
+o: 0-1
+p: (?x)😀
+i: \u{1F600}
+o: 0-2
+p: (?x)\0 101
+i: A
+o: 0-1
+p: (?x)\01 01
+i: A
+o: 0-1
+p: (?x)\0 4 7
+i: '7
+o: 0-1
+p: (?x)\p {L}
+i: A
+o: 0-1
+p: (?x)\p{ L}
+i: A
+o: 0-1
+p: (?x)\p{L }
+e: Unknown character property name {L }
+p: (?x)\p L
+i: A
+o: 0-1
+p: (?x)[\p {L}]
+i: a
+o: 0-1
+p: (?x)(?<a>x)\k <a>
+i: xx
+o: 0-2,0-1
+p: (?x)(?<a>x)\k< a>
+i: xx
+o: 0-2,0-1
+p: (?x)a{1 2}
+i: aaaaaaaaaaaaaa
+o: 0-12
+p: (?x)a{ 1}
+e: Illegal repetition
+p: (?x)a{1, 2}
+i: aaa
+o: 0-2 2-3
+p: (?x)a{1 ,2}
+i: aaa
+o: 0-2 2-3
+p: (?x)a{1,2 0}
+i: aaaaaaaaaaaaaaaaaaaaaaaa
+o: 0-20 20-24
+p: (?x)\c a
+i: !
+o: 0-1
+p: (?x)\ a
+i: a
+o: NONE
+i:  a
+o: 0-2
+p: (?x)\ #
+i: #
+o: NONE
+p: (?x)\ 
+i:  
+o: 0-1
+p: (?x)(a)\ 1
+i: aa
+o: NONE
+i: a 1
+o: 0-3,0-1
+p: (?x)(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\1 0
+i: abcdefghija0
+o: NONE
+i: abcdefghijj
+o: 0-11,0-1,1-2,2-3,3-4,4-5,5-6,6-7,7-8,8-9,9-10
+p: (?x)\Q a \E
+i:  a 
+o: 0-3
+p: (?x)\ Q a\E
+e: Illegal/unsupported escape sequence
+p: (?x)[a- z]
+i: m
+o: 0-1
+p: (?x)[a -z]
+i: m
+o: 0-1
+p: (?x)[\ d]
+i: 5 d
+o: 1-2 2-3
+p: (?x)a+ ?
+i: aaa
+o: 0-1 1-2 2-3
+p: (?x)a+ +
+i: aaa
+o: 0-3
+p: (?x)[a&& b]
+i: ab
+o: NONE
+p: (?x)\R
+i: \n
+o: 0-1
+## lookbehind maximum length at run time
+p: (?<!a*b*)x
+i: abx x
+o: 2-3 4-5
+p: (?<=abc*)x
+i: abx
+o: 2-3
+p: (?<=ab(?:c)?(?:d)*)x
+i: x abx abcx
+o: 4-5 9-10
+p: (?<=(?:ab)?(?:c)*)x
+i: x ax abx cx
+o: 3-4 7-8 10-11
+p: (?<=(?:abc)?(?:c)*)x
+i: x ax aax abcx
+o: 3-4 7-8 12-13
+p: (?<!(?:abc)?(?:c)*)x
+i: x ax
+o: 0-1
+p: (?<=(?:bcd)*a*)x
+i: x ax
+o: NONE
+p: (?<=a*b*)x
+i: abx
+o: NONE
+p: (?<=(?:a)*bc(?:d){2})x
+i: abcddx
+o: 5-6
+## nesting depth
+p: (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+i: a
+o: 0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1,0-1
 ## fuzz: character classes
 p: [c]
 i: abcd-&[]^1x _

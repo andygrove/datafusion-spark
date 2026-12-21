@@ -18,12 +18,17 @@ const MAX_MATCHES: usize = 50;
 const UTF16_POSITION: &str =
     "Java can stop in the middle of a UTF-16 surrogate pair, which has no UTF-8 offset";
 const UNSUPPORTED: &str = "not supported yet, and rejected with an error";
-const LOOKBEHIND_ALTERNATION: &str = "in a lookbehind, Java never matches an alternative with an \
-     unbounded repeat after other characters, like `bc+` in `(?<=a|bc+)`";
-const ATOMIC_CAPTURES: &str = "Java keeps the groups set in an atomic group or possessive repeat \
-     after backtracking past it";
+const LOOKBEHIND_ALTERNATION: &str = "a lookbehind only tries lengths up to Java's maximum, \
+     where an alternative whose length overflows doesn't count, like `bc+` in `(?<=a|bc+)`";
+const LOOKBEHIND_SHORTEST: &str = "Java tries the shortest match of a lookbehind first, and \
+     doesn't backtrack into it, which shows in its groups";
+const LEFTOVER_CAPTURES: &str = "Java keeps the groups set in an atomic group, a possessive \
+     repeat or a negative lookaround after backtracking past it";
 const TRAILING_INTERSECTION: &str =
-    "a trailing `&&]` after a nested class drops part of the class in Java (or throws)";
+    "a trailing `&&` before the `]` drops part of the class in Java, or throws";
+
+/// Groups nested 65 deep, deeper than fancy-regex allows.
+const DEEP: &str = "(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))";
 
 /// Differences from Java that are known and accepted: the pattern, the input (`None` for
 /// whether the pattern compiles), and the reason. A listed difference that no longer occurs
@@ -49,7 +54,24 @@ const KNOWN_DIFFERENCES: &[(&str, Option<&str>, &str)] = &[
         Some("abcd-&[]^1x _"),
         TRAILING_INTERSECTION,
     ),
-    ("(?>(a))b|a", Some("ac"), ATOMIC_CAPTURES),
+    ("(?>(a))b|a", Some("ac"), LEFTOVER_CAPTURES),
+    ("(?!(a))", Some("a"), LEFTOVER_CAPTURES),
+    ("(?<!(a))b", Some("ab b"), LEFTOVER_CAPTURES),
+    (r"[?\d&&]", Some("?5"), TRAILING_INTERSECTION),
+    (r"[.\w&&]", Some(".a"), TRAILING_INTERSECTION),
+    (r"[a\d&&]", Some("a5"), TRAILING_INTERSECTION),
+    (r"[\d\p{L}&&]", Some("x5"), TRAILING_INTERSECTION),
+    (r"[\da-c&&]", Some("b5"), TRAILING_INTERSECTION),
+    (r"[\d[a]&&]", Some("a5"), TRAILING_INTERSECTION),
+    ("(?<=(a{1,3}))b", Some("aaab"), LOOKBEHIND_SHORTEST),
+    ("(?<=(aa|a))b", Some("aab"), LOOKBEHIND_SHORTEST),
+    ("(?<=(a*))b", Some("aab"), LOOKBEHIND_SHORTEST),
+    (r"(?<=(b|ab))\1", Some("abab"), LOOKBEHIND_SHORTEST),
+    (r"(?<=|())\1\P{L}", Some(","), LOOKBEHIND_SHORTEST),
+    ("(?<=(abc)*)x", Some("abcx"), LOOKBEHIND_SHORTEST),
+    ("(?<=(a)*)x", Some("aax"), LOOKBEHIND_SHORTEST),
+    ("(?<=(a[bc]d)*)x", Some("abdx"), LOOKBEHIND_SHORTEST),
+    (DEEP, None, UNSUPPORTED),
     (
         "(?<=a|bc+)c",
         Some("aabbc abc xyc bcc\\nc"),

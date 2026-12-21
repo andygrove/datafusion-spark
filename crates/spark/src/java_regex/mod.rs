@@ -19,11 +19,17 @@
 //!   `$` and `\Z`, and `$` matching before a final line terminator.
 //! - `\w`, `\d`, `\s` and the POSIX classes like `\p{Alpha}` match only ASCII unless the `U`
 //!   flag is set, and `(?i)` only folds ASCII unless the `u` or `U` flag is set.
+//! - How `(?i)` applies to ranges and properties, where Java doesn't simply add the case
+//!   variants of each character.
 //! - JDK 17's `\b`, which differs from both `\w` and the Unicode definition.
 //! - Character properties and classes as defined by JDK 17, which uses Unicode 13.
+//! - JDK quirks, such as how Java works out whether a lookbehind has a maximum length, and
+//!   repeats that don't backtrack into `\R`.
 //!
 //! The rules were found by testing JDK 17 as a black box, not from its source code, and
-//! `tests/java_regex.rs` compares this module with the JVM on a corpus of patterns.
+//! `tests/java_regex.rs` compares this module with the JVM on a corpus of patterns. Other JDK
+//! versions differ in places. JDK 11 folds case differently for properties, and JDK 21 has a
+//! different `\b` and folds case for supplementary characters in backreferences.
 //!
 //! ```
 //! use datafusion_spark::java_regex::JavaRegex;
@@ -38,15 +44,24 @@
 //! - Positions are byte offsets into UTF-8 text, where Java uses UTF-16 code units. Java
 //!   can also stop in the middle of a surrogate pair, after an empty match or in a
 //!   lookbehind next to a supplementary character, which has no UTF-8 equivalent.
-//! - `\X`, `\b{g}`, `\N{...}` and the `CANON_EQ` flag `(?c)` are not supported, and give
-//!   [`Error::Unsupported`].
-//! - Matching gives up with [`Error::Engine`] after fancy-regex's backtracking limit, where
-//!   Java keeps going. A pattern with `\b` finishes compiling the first time it is used on
-//!   text with combining marks or other unusual characters, and can return [`Error::Engine`]
-//!   then.
-//! - A few JDK quirks are not reproduced. Java keeps the groups set in an atomic group or a
-//!   possessive repeat after backtracking past it, and never matches some alternatives with
-//!   an unbounded repeat in a lookbehind. `tests/java_regex.rs` lists them all.
+//! - `\X`, `\b{g}`, `\N{...}`, the `CANON_EQ` flag `(?c)`, groups or classes nested 64
+//!   deep, and a pattern with case-insensitive backreferences both with and without Unicode
+//!   case folding are not supported, and give [`Error::Unsupported`].
+//! - fancy-regex runs a pattern with the regex crate where it can, and on its own
+//!   backtracking VM where the pattern needs it, such as with a backreference, a lookbehind,
+//!   `(?m)^`, an atomic group, or a `$` that doesn't end the pattern. The VM gives up with
+//!   [`Error::Engine`] where Java keeps going: after 20 million backtracking steps, which a
+//!   search over a few megabytes of text without a match can reach, and when its stack
+//!   reaches a million entries, which a repeat over a long stretch of text can, like
+//!   `(?m)^.*$` on a line of a million characters. A pattern with `\b` finishes compiling the
+//!   first time it is used on text with combining marks or other unusual characters, and can
+//!   return [`Error::Engine`] then.
+//! - A few JDK quirks are not reproduced. Java tries the shortest match of a lookbehind first
+//!   and doesn't backtrack into it, which shows in the groups it sets. It keeps the groups set
+//!   in an atomic group, a possessive repeat or a negative lookaround after backtracking past
+//!   it. A trailing `&&` before the `]` of a class drops part of the class. And a lookbehind
+//!   only tries lengths up to Java's maximum, so it never matches some alternatives with an
+//!   unbounded repeat. `tests/java_regex.rs` lists them all.
 //!
 //! [fancy-regex]: https://docs.rs/fancy-regex
 
@@ -62,6 +77,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use ast::Translation;
 use parse::BackrefCase;
 
 /// An error from compiling a pattern, or from running it.
@@ -106,8 +122,16 @@ struct Inner {
     pattern: String,
     groups: usize,
     group_names: HashMap<String, usize>,
+    /// The pattern for any search.
+    regex: Compiled,
+    /// For a pattern with `\G`, the pattern for a search after an empty match, compiled on
+    /// first use.
+    after_empty: Option<(ast::Node, OnceLock<Result<Compiled, Error>>)>,
     backref_fold: Option<fn(char) -> char>,
-    /// The translated pattern, for any text.
+}
+
+/// A translation of the pattern, compiled.
+struct Compiled {
     translated: String,
     /// The compiled `translated`. A pattern with `\b` compiles it on first use, as Java's
     /// `\b` translates to large lookarounds.
@@ -115,13 +139,60 @@ struct Inner {
     /// For a pattern with `\b`, a cheaper version for most text, see
     /// [`ast::word_boundary_is_simple`].
     simple: Option<fancy_regex::Regex>,
+    backref_fold: Option<fn(char) -> char>,
+}
+
+impl Compiled {
+    fn new(
+        node: &ast::Node,
+        after_empty: bool,
+        backref_fold: Option<fn(char) -> char>,
+    ) -> Result<Self, Error> {
+        let translate = |simple| {
+            let mut out = String::new();
+            node.translate(
+                &mut out,
+                Translation {
+                    simple,
+                    after_empty,
+                },
+            );
+            out
+        };
+        let translated = translate(false);
+        let regex = OnceLock::new();
+        let simple = if node.has_word_boundary() {
+            Some(compile(&translate(true), backref_fold)?)
+        } else {
+            let _ = regex.set(Ok(compile(&translated, backref_fold)?));
+            None
+        };
+        Ok(Compiled {
+            translated,
+            regex,
+            simple,
+            backref_fold,
+        })
+    }
+
+    /// The compiled pattern to search `text` with.
+    fn regex_for(&self, text: &str) -> Result<&fancy_regex::Regex, Error> {
+        match &self.simple {
+            Some(simple) if ast::word_boundary_is_simple(text) => Ok(simple),
+            _ => self
+                .regex
+                .get_or_init(|| compile(&self.translated, self.backref_fold))
+                .as_ref()
+                .map_err(Clone::clone),
+        }
+    }
 }
 
 impl fmt::Debug for JavaRegex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JavaRegex")
             .field("pattern", &self.inner.pattern)
-            .field("translated", &self.inner.translated)
+            .field("translated", &self.inner.regex.translated)
             .finish()
     }
 }
@@ -134,28 +205,19 @@ impl JavaRegex {
             BackrefCase::Ascii => ascii_fold as fn(char) -> char,
             BackrefCase::Unicode => unicode_fold,
         });
-        let translate = |simple| {
-            let mut out = String::new();
-            parsed.node.translate(&mut out, simple);
-            out
-        };
-        let translated = translate(false);
-        let regex = OnceLock::new();
-        let simple = if parsed.node.has_word_boundary() {
-            Some(compile(&translate(true), backref_fold)?)
-        } else {
-            let _ = regex.set(Ok(compile(&translated, backref_fold)?));
-            None
-        };
+        let regex = Compiled::new(&parsed.node, false, backref_fold)?;
+        let after_empty = parsed
+            .node
+            .has_previous_match_end()
+            .then(|| (parsed.node, OnceLock::new()));
         Ok(JavaRegex {
             inner: Arc::new(Inner {
                 pattern: pattern.to_string(),
                 groups: parsed.groups,
                 group_names: parsed.group_names,
-                backref_fold,
-                translated,
                 regex,
-                simple,
+                after_empty,
+                backref_fold,
             }),
         })
     }
@@ -207,7 +269,8 @@ impl JavaRegex {
 
     /// The spans of successive matches in `text`, like repeated calls to `Matcher.find()`.
     /// Each search starts where the previous match ended, or one character later after an
-    /// empty match.
+    /// empty match. `\G` stays at the end of the previous match, so it can't match in the
+    /// search after an empty match.
     pub fn find_iter<'r, 't>(&'r self, text: &'t str) -> FindIter<'r, 't> {
         FindIter(Searches::new(self, text))
     }
@@ -220,17 +283,23 @@ impl JavaRegex {
 
     /// The compiled pattern to search `text` with.
     fn regex_for(&self, text: &str) -> Result<&fancy_regex::Regex, Error> {
-        let inner = &*self.inner;
-        match &inner.simple {
-            Some(simple) if ast::word_boundary_is_simple(text) => Ok(simple),
-            _ => inner
-                .regex
-                .get_or_init(|| compile(&inner.translated, inner.backref_fold))
-                .as_ref()
-                .map_err(Clone::clone),
-        }
+        self.inner.regex.regex_for(text)
+    }
+
+    /// The compiled pattern to search `text` with right after an empty match.
+    fn regex_after_empty(&self, text: &str) -> Result<&fancy_regex::Regex, Error> {
+        let Some((node, compiled)) = &self.inner.after_empty else {
+            return self.regex_for(text);
+        };
+        compiled
+            .get_or_init(|| Compiled::new(node, true, self.inner.backref_fold))
+            .as_ref()
+            .map_err(Clone::clone)?
+            .regex_for(text)
     }
 }
+
+const BACKTRACK_LIMIT: usize = 20_000_000;
 
 fn compile(
     pattern: &str,
@@ -238,8 +307,15 @@ fn compile(
 ) -> Result<fancy_regex::Regex, Error> {
     fancy_regex::RegexBuilder::new(pattern)
         .backref_fold(backref_fold)
+        .backtrack_limit(BACKTRACK_LIMIT)
         .build()
-        .map_err(engine_error)
+        .map_err(|e| match e {
+            fancy_regex::Error::ParseError(
+                _,
+                fancy_regex::ParseError::RecursionExceeded,
+            ) => Error::Unsupported("a pattern nested this deeply".to_string()),
+            e => engine_error(e),
+        })
 }
 
 fn find_at(
@@ -295,21 +371,24 @@ impl Captures {
 /// Successive searches the way `Matcher.find()` does them.
 #[derive(Debug)]
 struct Searches<'r, 't> {
+    re: &'r JavaRegex,
     /// The compiled pattern for the text, picked once for all the searches.
     regex: Result<&'r fancy_regex::Regex, Error>,
-    groups: usize,
     text: &'t str,
     /// Where the next search starts, or `None` when the searches are done.
     next: Option<usize>,
+    /// Whether the previous match was empty.
+    after_empty: bool,
 }
 
 impl<'r, 't> Searches<'r, 't> {
-    fn new(regex: &'r JavaRegex, text: &'t str) -> Self {
+    fn new(re: &'r JavaRegex, text: &'t str) -> Self {
         Searches {
-            regex: regex.regex_for(text),
-            groups: regex.inner.groups,
+            re,
+            regex: re.regex_for(text),
             text,
             next: Some(0),
+            after_empty: false,
         }
     }
 
@@ -325,15 +404,21 @@ impl<'r, 't> Searches<'r, 't> {
         span: impl FnOnce(&T) -> Range<usize>,
     ) -> Option<Result<T, Error>> {
         let start = self.next.take()?;
-        let regex = match &self.regex {
-            Ok(regex) => *regex,
-            Err(e) => return Some(Err(e.clone())),
+        let regex = if self.after_empty {
+            self.re.regex_after_empty(self.text)
+        } else {
+            self.regex.clone()
         };
-        let found = match search(regex, self.groups, self.text, start) {
+        let regex = match regex {
+            Ok(regex) => regex,
+            Err(e) => return Some(Err(e)),
+        };
+        let found = match search(regex, self.re.inner.groups, self.text, start) {
             Ok(found) => found?,
             Err(e) => return Some(Err(e)),
         };
         let m = span(&found);
+        self.after_empty = m.is_empty();
         self.next = if m.is_empty() {
             self.text[m.end..]
                 .chars()
@@ -380,8 +465,12 @@ fn ascii_fold(c: char) -> char {
 }
 
 /// Maps each character to a representative of the characters that Java's Unicode
-/// case-insensitive matching treats as equal to it.
+/// case-insensitive matching treats as equal to it. Java compares a backreference one UTF-16
+/// unit at a time, so a supplementary character only equals itself there.
 fn unicode_fold(c: char) -> char {
+    if !c.is_ascii() && c.len_utf16() == 2 {
+        return c;
+    }
     static FOLD: LazyLock<HashMap<u32, u32>> = LazyLock::new(|| {
         // union-find over the pairs, with the smallest code point as the representative
         let mut parent: HashMap<u32, u32> = HashMap::new();

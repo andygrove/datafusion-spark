@@ -9,6 +9,9 @@ use std::fmt::Write;
 
 const MAX: u32 = 0x10FFFF;
 
+/// A class that never matches.
+pub(crate) const NEVER: &str = r"[^\x{0}-\x{10FFFF}]";
+
 /// A set of code points, as sorted, non-overlapping, non-adjacent inclusive ranges.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CharSet {
@@ -46,10 +49,6 @@ impl CharSet {
         };
         set.normalize();
         set
-    }
-
-    pub(crate) fn all() -> Self {
-        CharSet::from_range(0, MAX)
     }
 
     /// The single character in the set, if it has exactly one.
@@ -167,7 +166,7 @@ impl CharSet {
             }
         }
         if !any {
-            return String::from(r"[^\x{0}-\x{10FFFF}]");
+            return String::from(NEVER);
         }
         s.push(']');
         s
@@ -190,7 +189,7 @@ mod tests {
         assert!(!a.ranges_contain('a' as u32));
         assert!(a.ranges_contain('b' as u32));
         assert!(!a.ranges_contain('A' as u32));
-        let mut all = CharSet::all();
+        let mut all = CharSet::from_range(0, MAX);
         all.negate();
         assert_eq!(all, CharSet::new());
         assert_eq!(all.to_class(), r"[^\x{0}-\x{10FFFF}]");

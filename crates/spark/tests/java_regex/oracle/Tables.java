@@ -117,6 +117,8 @@ public class Tables {
         }
 
         caseTables(out);
+        caseMappings(out);
+        verifyRangeCaseModel();
 
         generalCategories(out);
         unicodeProperties(out);
@@ -481,6 +483,59 @@ public class Tables {
             x = parent[x];
         }
         return x;
+    }
+
+    /// The single-character case mappings, which `(?iu)` uses for ranges.
+    private static void caseMappings(StringBuilder out) {
+        String[][] mappings = {{"TO_UPPER", "toUpperCase"}, {"TO_LOWER", "toLowerCase"}};
+        for (String[] mapping : mappings) {
+            out.append("/// Pairs `(c, Character.").append(mapping[1])
+                    .append("(c))` where the two differ, sorted by `c`.\n");
+            out.append("pub(crate) static ").append(mapping[0]).append(": &[(u32, u32)] = &[\n");
+            for (int cp = 0; cp <= MAX; cp++) {
+                int m = mapping[0].equals("TO_UPPER") ? Character.toUpperCase(cp) : Character.toLowerCase(cp);
+                if (isScalar(cp) && m != cp) {
+                    out.append(String.format("    (0x%X, 0x%X),\n", cp, m));
+                }
+            }
+            out.append("];\n\n");
+        }
+    }
+
+    // The model of `(?iu)` ranges that src/java_regex/parse.rs implements: `[lo-hi]` matches
+    // `c` when `c`, its upper case, its lower case, or the lower case of its upper case is in
+    // the range. Checks every code point with a case mapping against random ranges.
+    private static void verifyRangeCaseModel() {
+        List<Integer> cased = new ArrayList<>();
+        for (int cp = 0; cp <= MAX; cp++) {
+            if (isScalar(cp) && (Character.toUpperCase(cp) != cp || Character.toLowerCase(cp) != cp
+                    || Character.toTitleCase(cp) != cp)) {
+                cased.add(cp);
+            }
+        }
+        Random random = new Random(17);
+        List<int[]> ranges = new ArrayList<>(List.of(
+                new int[] {'A', 'Z'}, new int[] {'a', 'z'}, new int[] {'K', 'K'},
+                new int[] {0xDF, 0xDF}, new int[] {0x100, 0x17F}, new int[] {0x10400, 0x1044F}));
+        for (int i = 0; i < 300; i++) {
+            int lo = cased.get(random.nextInt(cased.size())) - random.nextInt(4);
+            int hi = lo + random.nextInt(i % 3 == 0 ? 300 : 8);
+            ranges.add(new int[] {Math.max(lo, 0), hi});
+        }
+        for (int[] range : ranges) {
+            Pattern p = Pattern.compile(String.format("(?iu)[\\x{%X}-\\x{%X}]", range[0], range[1]));
+            for (int c : cased) {
+                boolean model = false;
+                for (int m : new int[] {c, Character.toUpperCase(c), Character.toLowerCase(c),
+                        Character.toLowerCase(Character.toUpperCase(c))}) {
+                    model |= m >= range[0] && m <= range[1];
+                }
+                if (model != p.matcher(str(c)).matches()) {
+                    throw new IllegalStateException(String.format(
+                            "(?iu) range model fails for %s on U+%04X", p, c));
+                }
+            }
+        }
     }
 
     /// Groups characters related by Character's case mappings, then tests every

@@ -1264,6 +1264,632 @@ i: un café noir
 p: \Bé
 i: café
 
+## counted repeat parsing
+p: a{2,2
+p: a{2,2x
+i: aax
+p: a*{2,2x
+p: a{2,2}
+i: aaa
+p: a{2, 2 }
+i: aaa
+p: (?x)a{2, 2 }
+i: aaa
+p: k*{3}+
+i: kkk
+p: a?{1}?
+i: a
+p: a*{3}?
+i: aa
+p: a*?{3}+
+i: aa
+p: a*{3}{2}+
+i: a
+p: a{2}+{3}?
+i: aa
+p: a*{3}*
+p: a*{3}++
+p: a*{3}?+
+
+## zero-width repeats
+p: (){0}
+i:
+p: \p{Alpha}(){0}
+i: e
+p: ()*
+i:
+p: ()?
+i:
+p: ()+
+i:
+p: (){0,}
+i:
+p: (){1,}
+i:
+p: (){0,2}
+i:
+p: (){1,2}
+i:
+p: ()??
+i:
+p: ()*?
+i:
+p: ()+?
+i:
+p: (?<n>)*
+i:
+p: (?:())*
+i:
+p: (?:(){0})
+i:
+p: (()){0,1}
+i:
+p: ((?=(a))){0,1}
+i: a
+p: ((?=(a)))*
+i: a
+p: (?=(a))*
+i: a
+p: (?=(a))?
+i: a
+p: (?=(a)){0}
+i: a
+p: (?=(a))??
+i: a
+p: (\b)*
+i: a
+
+## line breaks under repeats
+p: \R{2,}
+i: a\r\nb
+p: (?:\R){2,}
+i: a\r\nb
+p: (\R){2,}
+i: a\r\nb
+p: (?:\R|x){2,}
+i: a\r\nb
+p: \R{2}
+i: \r\n
+p: \R?\n
+i: \r\n
+p: \R??\n
+i: \r\n
+p: \R*\n
+i: \r\n
+p: \R+\n
+i: \r\n\r\n
+p: \R++
+i: \r\n
+p: \R\R
+i: a\r\nb
+p: (?:\R\n){1}
+i: \r\n
+p: (?:\R\n)+
+i: \r\n
+p: (?:x\R)+\n
+i: x\r\n
+p: (x\R)+\n
+i: x\r\n
+p: (?:x\R){1}\n
+i: x\r\n
+p: (?:x\R)?\n
+i: x\r\n
+p: (?:x\R)+?\n
+i: x\r\n
+p: (?:\R)?\n
+i: \r\n
+p: (\R)?\n
+i: \r\n
+p: (?:x\R|y)+\n
+i: x\r\n
+p: (?:x(?:\R|y))+\n
+i: x\r\n
+p: (?:\Rz|\R)+\n
+i: \r\n
+p: (?:x\R\n)+
+i: x\r\n
+p: \R{1}\n
+i: \r\n
+
+## U and u flags
+p: (?iu)(?-U)k
+i: \u{212A}
+p: (?iU)(?-u)k
+i: \u{212A}
+p: (?iU)(?-u)é
+i: É
+p: (?iU)k
+i: \u{212A}
+p: (?iUu)(?-U)k
+i: \u{212A}
+p: (?U)(?-u)\w
+i: é
+p: (?iU)(?-u)[a-z]
+i: \u{212A}
+p: (?iU)(?-u)(a)\1
+i: aA
+p: (?iU)(?-u)(é)\1
+i: éÉ
+p: (?iU)(é)\1
+i: éÉ
+
+## case-insensitive ranges
+p: (?iu)[\x{100}-\x{17F}]
+i: sS\u{17F}
+p: (?iu)[^\x{100}-\x{17F}]
+i: sS\u{17F}a
+p: (?iu)[A-Z]
+i: \u{212A}\u{130}\u{17F}\u{131}k
+p: (?iu)[a-z]
+i: \u{212A}\u{130}\u{17F}\u{131}K
+p: (?iu)[K-K]
+i: \u{212A}kK
+p: (?iu)[K]
+i: \u{212A}kK
+p: (?iu)[\x{DF}-\x{DF}]
+i: \u{1E9E}\u{DF}
+p: (?iu)[\x{DF}]
+i: \u{1E9E}\u{DF}
+p: (?iu)[\x{3A0}-\x{3A9}]
+i: \u{3C0}\u{3C9}\u{2126}\u{3D6}
+p: (?i)[A-Z]
+i: \u{212A}\u{17F}k
+p: (?iu)[\x{10400}-\x{10410}]
+i: \u{10428}\u{10438}\u{10400}
+
+## case-insensitive properties
+p: (?i)\p{Lu}
+i: é\u{DF}\u{131}\u{2C5}1
+p: (?iu)\p{Lu}
+i: é\u{DF}\u{131}\u{2C5}1
+p: (?i)\p{IsLu}
+i: é\u{2C5}
+p: (?i)\p{gc=Lu}
+i: é\u{2C5}
+p: (?i)\p{Ll}
+i: É\u{2C5}
+p: (?i)\p{Lt}
+i: Aa
+p: (?i)\P{Lu}
+i: é\u{2C5}1
+p: (?i)[^\p{Lu}]
+i: é\u{2C5}1
+p: (?i)\p{LC}
+i: é
+p: (?i)\p{L}
+i: é\u{345}
+p: (?iu)\p{L}
+i: é\u{345}
+p: (?i)\p{Lower}
+i: AaÉé\u{212A}
+p: (?iu)\p{Lower}
+i: AaÉé\u{212A}
+p: (?iu)\p{Upper}
+i: AaÉé\u{212A}
+p: (?iU)\p{Lower}
+i: AaÉé\u{2C5}\u{2170}
+p: (?iU)\p{Upper}
+i: AaÉé\u{2C5}\u{2170}
+p: (?i)\p{IsLower}
+i: AaÉé\u{2C5}
+p: (?i)\p{IsLowercase}
+i: AaÉé\u{2C5}\u{2170}\u{2160}
+p: (?i)\p{IsUppercase}
+i: aé\u{2C5}\u{2170}
+p: (?i)\p{IsTitlecase}
+i: Aa\u{2C5}
+p: (?i)\p{javaLowerCase}
+i: A\u{2C5}
+p: (?i)\p{javaUpperCase}
+i: a\u{2C5}
+p: (?i)\p{javaTitleCase}
+i: Aa
+p: (?i)\p{Alpha}
+i: \u{212A}
+p: (?iu)\p{Alpha}
+i: \u{212A}\u{17F}
+p: (?iu)\p{ASCII}
+i: \u{212A}\u{17F}
+p: (?iu)\p{InGreek}
+i: \u{2126}
+p: (?iu)\p{IsGreek}
+i: \u{2126}
+p: (?iu)\p{InLatin_1_Supplement}
+i: \u{178}\u{FF}
+p: (?i)\p{IsAlphabetic}
+i: \u{212A}
+p: (?i)[\p{Lu}x]
+i: éX
+p: (?i)[\p{Lu}&&\p{IsLatin}]
+i: éδ
+p: (?i)\p{L1}
+i: \u{178}
+
+## supplementary backreferences
+p: (?iu)(\x{10400})\1
+i: \u{10400}\u{10428} 
+i: \u{10400}\u{10400}
+p: (?iu)\x{10400}
+i: \u{10428}
+p: (?iu)(\x{1E900})\1
+i: \u{1E900}\u{1E922} 
+
+## surrogates in classes
+p: [\uD800-\uDFFF]
+i: -a
+p: [^\uD800-\uDFFF]
+i: -
+p: [\uD800-\uDBFF][\uDC00-\uDFFF]
+i: --
+p: [\^@-\uDFFF]
+i: ^@A
+p: [a-\uD800]
+i: b
+p: [\uD800]
+i: \u{D7FF}
+p: \uD800
+i: a
+p: [😀]
+i: \u{1F600}
+
+## previous match end after an empty match
+p: \G
+i: ab
+p: \G\w*
+i: ab cd
+p: \G|a
+i: ba
+p: \Ga|b
+i: aabab
+p: a*\G
+i: aab
+p: (?:\G\w)*
+i: ab cd
+
+## quotes in classes
+p: [\Qa\E-c]
+i: b-
+p: [a-\Qc\E]
+i: b-
+p: [\Qa-c\E]
+i: b-
+p: [\Q\E]
+p: [\Q\E]]
+i: ]
+p: [a\Q\E-c]
+i: b-
+p: [a-\Q\Ec]
+i: b-
+p: [\Qab\E-c]
+i: ab-c
+p: [a-\Qcd\E]
+i: bd-
+p: [a-\Qcde\Ex]
+i: bdex-
+p: [\Qa\E&&a]
+i: a
+p: [\Q&&\E]
+i: &
+p: [a\Q&&\E]
+i: &a
+p: [\Q[\E]
+i: [
+p: [\Q^\Ea]
+i: ^a
+p: [^\Q^\Ea]
+i: ^ab
+p: [\Q]\E]
+i: ]
+p: [a\Q]\E
+p: (?x)[\Qa b\E]
+i: ab 
+p: [\Qa\\E]
+i: a\\
+p: [\Qa
+p: [\Qa]
+i: a]
+p: (?i)[\QA\E-C]
+i: b
+
+## lookbehind captures
+# Java tries the shortest lookbehind first, and doesn't backtrack into it
+p: (?<=(a{1,3}))b
+i: aaab
+p: (?<=(aa|a))b
+i: aab
+p: (?<=(a*))b
+i: aab
+p: (?<=(b|ab))\1
+i: abab
+p: (?<=|())\1\P{L}
+i: ,
+p: (?=(a|ab))\1c
+i: abc
+
+## negative lookaround captures
+p: (?!(a))
+i: a
+p: (?<!(a))b
+i: ab b
+
+## trailing intersections
+p: [?\d&&]
+i: ?5
+p: [.\w&&]
+i: .a
+p: [ab&&]
+i: ab
+p: [a\d&&]
+i: a5
+p: [\d\p{L}&&]
+i: x5
+p: [\da-c&&]
+i: b5
+p: [\d[a]&&]
+i: a5
+p: [\d&&]
+i: 5
+p: [\d$&&]
+i: $5
+
+## lookbehind maximum length
+p: (?<=(?:a|bc){1,3})x
+p: (?<=(a|bc){1,3})x
+p: (?<=(?:a|bc){1})x
+p: (?<=(?:a|bc)?)x
+i: bcx ax
+p: (?<=(?:ab){1,3})x
+i: ababx
+p: (?<=(?:a|b){1,3})x
+p: (?<=(?:a|bc)(?:a|bc))x
+i: abcx
+p: (?<=(?:a+){1,3})x
+p: (?<=(?:a{1,2}){1,3})x
+p: (?<=a{1,2}{1,3})x
+i: aax
+p: (?<=(?:a{1,2}b){1,3})x
+p: (?<=(?:ab?){2})x
+p: (?<=(?:ab?)?)x
+i: ax
+p: (?<=(abc)*)x
+i: abcx
+p: (?<=(ab)*)x
+p: (?<=(?:abc)*)x
+i: abcx
+p: (?<=(?:ab)*)x
+p: (?<=(a)*)x
+i: aax
+p: (?<=( \Z)*)x
+i: x
+p: (?<=(\Z)*)x
+i: x
+p: (?<=(a\Z)*)x
+i: x
+p: (?<=(abcd)*)x
+p: (?<=(abcde)*)x
+i: x
+p: (?<=(a.c)*)x
+i: x
+p: (?<=(a[bc]d)*)x
+i: abdx
+p: (?<=(a|b)*)x
+p: (?<=(?:abc|def)*)x
+p: (?<=(?:abc)+)x
+i: abcx
+p: (?<=(?:ab)+)x
+p: (?<=(?:abc){2,})x
+i: abcabcx
+p: (?<=(?:ab){2,})x
+p: (?<=a(?:bc)*)x
+p: (?<=a(?:bcd)*)x
+i: abcdx
+p: (?<=\R*)x
+p: (?<=(?:\R)*)x
+p: (?<=\R{2})x
+i: \r\n\nx
+p: (?<=(?:\R){2})x
+i: \n\nx
+p: (?<=\R{1,2})x
+i: \nx
+p: (?<=(?:\R)?)x
+i: x
+p: (?<=(?:(abc))*)x
+i: x
+p: (?<=(?:abc)*?)x
+i: x
+p: (?<=(?:abc)*+)x
+i: x
+p: (?<=(?>ab)*)x
+p: (?<=(?>abc)*)x
+i: x
+p: (?<=(?:\x{1F600}b)*)x
+p: (?<=(?:\x{1F600}\x{1F600}\x{1F600})*)x
+i: x
+p: (?<=ab(?:c)*)x
+p: (?<=ab(c)*)x
+p: (?<=ab[c]*)x
+i: abccx
+p: (?<=abc*)x
+i: abx
+p: (?<=a*(?:b)*)x
+p: (?<=(?:bcd)*a*)x
+i: x
+p: (?<=a*b*)x
+i: abx
+p: (?<=(?:a)*(?:b)*)x
+p: (?<=(?:a)*b)x
+i: abx
+p: (?<=(?:a)*bc(?:d){2})x
+i: abcddx
+p: (?<=(?:abc)*(?:abc)*)x
+p: (?<=(?:ab){1073741823})x
+i: x
+p: (?<=(?:ab){1073741824})x
+p: (?<=(?:abc){715827882})x
+i: x
+p: (?<=(?:abc){715827883})x
+p: (?<=(?:abc){0,715827883})x
+p: (?<=(?:a{2}){1,3})x
+i: aax
+p: (?<=(?:a{2})*)x
+p: (?<=(?:a{3})*)x
+i: x
+p: (?<=(?:a|a){2})x
+p: (?<=(?:a(?:b|c))*)x
+p: (?<=(?:a(?:bc)?)*)x
+p: (?<=(?:(?:abc)?)*)x
+p: (?<=(?:(?:abc){2}a)*)x
+i: x
+p: (?<=(?:(?:abc)*a)*)x
+p: (?<=(?:a|bcd)(?:abc)*)x
+i: ax
+p: (?<=xyz(?:abc)*)x
+p: (?<=(?:abcd)?(?:abc)*)x
+i: x
+p: (?<=(?:ab)?(?:c)*)x
+i: x
+p: (?<=(?:a|b)(?:c)*)x
+i: ax
+p: (?<=(?:a|b)c(?:d)*)x
+p: (?<=a?(?:b)*)x
+p: (?<=ab?(?:abc)*)x
+i: ax
+p: (?<=ab?(?:c)*)x
+p: (?<=ab|xyz(?:abc)*)x
+p: (?<=ab|cd(?:abc)*)x
+i: abx
+p: (?<=(?:ab|c){0,1})x
+i: abx
+p: (?<=(?:a|bc)+)x
+p: (?<=(?:ab){1}(?:b)*)x
+p: (?<=(?:ab){1073741823}(?:c){1})x
+i: x
+
+## comments mode inside constructs
+p: (?x)( ?:a)
+i: a
+p: (?x)(? i)a
+i: A
+p: (?x)(?i -x) a
+i: a a
+p: (?x)(?< a>x)\k<a>
+i: xx
+p: (?x)(?<a >x)
+i: x
+p: (?x)(?<a b>x)\k<ab>
+i: xx
+p: (?x)(? <a>x)
+p: (?x)(? :a)
+i: a
+p: (?x)(?< =a)x
+i: ax
+p: (?x)(?< !a)x
+i: ax bx
+p: (?x)(?<= a)x
+i: ax
+p: (?x)\x 41
+i: A
+p: (?x)\x4 1
+i: A
+p: (?x)\x{ 41}
+i: A
+p: (?x)\x{4 1}
+i: A
+p: (?x)\x {41}
+i: A
+p: (?x)\x{41 }
+i: A
+p: (?x)\u 0041
+i: A
+p: (?x)\u00 41
+i: A
+p: (?x)😀
+i: \u{1F600}
+p: (?x)\0 101
+i: A
+p: (?x)\01 01
+i: A
+p: (?x)\0 4 7
+i: '7
+p: (?x)\p {L}
+i: A
+p: (?x)\p{ L}
+i: A
+p: (?x)\p{L }
+p: (?x)\p L
+i: A
+p: (?x)[\p {L}]
+i: a
+p: (?x)(?<a>x)\k <a>
+i: xx
+p: (?x)(?<a>x)\k< a>
+i: xx
+p: (?x)a{1 2}
+i: aaaaaaaaaaaaaa
+p: (?x)a{ 1}
+p: (?x)a{1, 2}
+i: aaa
+p: (?x)a{1 ,2}
+i: aaa
+p: (?x)a{1,2 0}
+i: aaaaaaaaaaaaaaaaaaaaaaaa
+p: (?x)\c a
+i: !
+p: (?x)\ a
+i: a
+i:  a
+p: (?x)\ #
+i: #
+p: (?x)\ 
+i:  
+p: (?x)(a)\ 1
+i: aa
+i: a 1
+p: (?x)(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\1 0
+i: abcdefghija0
+i: abcdefghijj
+p: (?x)\Q a \E
+i:  a 
+p: (?x)\ Q a\E
+p: (?x)[a- z]
+i: m
+p: (?x)[a -z]
+i: m
+p: (?x)[\ d]
+i: 5 d
+p: (?x)a+ ?
+i: aaa
+p: (?x)a+ +
+i: aaa
+p: (?x)[a&& b]
+i: ab
+p: (?x)\R
+i: \n
+
+## lookbehind maximum length at run time
+p: (?<!a*b*)x
+i: abx x
+p: (?<=abc*)x
+i: abx
+p: (?<=ab(?:c)?(?:d)*)x
+i: x abx abcx
+p: (?<=(?:ab)?(?:c)*)x
+i: x ax abx cx
+p: (?<=(?:abc)?(?:c)*)x
+i: x ax aax abcx
+p: (?<!(?:abc)?(?:c)*)x
+i: x ax
+p: (?<=(?:bcd)*a*)x
+i: x ax
+p: (?<=a*b*)x
+i: abx
+p: (?<=(?:a)*bc(?:d){2})x
+i: abcddx
+
+## nesting depth
+p: (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+i: a
+
 ## fuzz: character classes
 p: [c]
 i: abcd-&[]^1x _

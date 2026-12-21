@@ -8,7 +8,8 @@ use crate::java_regex::charset::CharSet;
 use crate::java_regex::tables;
 
 /// The set of characters for the property `name` in `\p{name}`, or `None` if Java doesn't
-/// know the name. `unicode` is whether the `U` flag is set, which changes the POSIX classes.
+/// know the name. `unicode` is whether the `U` flag is set, which changes the POSIX classes,
+/// and `case_insensitive` whether the `i` flag is set, see [`cased`].
 ///
 /// Java's names, as found by testing JDK 17:
 /// - Without a prefix: a general category (case-sensitive, like `Lu`), a POSIX class like
@@ -18,51 +19,144 @@ use crate::java_regex::tables;
 /// - `In` and a block name in any case.
 /// - `key=value`, where the key is `gc`/`general_category`, `sc`/`script` or `blk`/`block` in
 ///   any case.
-pub(crate) fn lookup(name: &str, unicode: bool) -> Option<CharSet> {
+pub(crate) fn lookup(
+    name: &str,
+    unicode: bool,
+    case_insensitive: bool,
+) -> Option<CharSet> {
+    let (property, set) = resolve(name, unicode)?;
+    Some(match property {
+        Property::Cased(case) if case_insensitive => cased(case, unicode),
+        _ => CharSet::from_table(set),
+    })
+}
+
+/// What a property name refers to, where it matters for case-insensitive matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Property {
+    /// A property that means upper case, lower case or title case.
+    Cased(Case),
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    /// The general categories `Lu`, `Ll` and `Lt`.
+    Category,
+    /// The POSIX classes `Lower` and `Upper`.
+    Posix,
+    /// The Unicode properties `Lowercase`, `Uppercase` and `Titlecase`, and the `java...`
+    /// classes for them.
+    Property,
+}
+
+/// With the `i` flag, Java matches the other cases only for some properties, and not by
+/// adding the case variants of their characters. `\p{Lu}`, `\p{Ll}` and `\p{Lt}` all match
+/// `\p{LC}`, `\p{Lower}` and `\p{Upper}` match `[a-zA-Z]`, and the Unicode case properties
+/// match all of upper, lower and title case. Other properties don't change. This holds with
+/// and without the `u` flag.
+fn cased(case: Case, unicode: bool) -> CharSet {
+    match case {
+        Case::Category => CharSet::from_table(
+            find(tables::GENERAL_CATEGORIES, "LC").expect("LC is a category"),
+        ),
+        Case::Posix if !unicode => {
+            let mut set = CharSet::from_range('a' as u32, 'z' as u32);
+            set.add_range('A' as u32, 'Z' as u32);
+            set
+        }
+        Case::Posix | Case::Property => {
+            let mut set = CharSet::new();
+            for name in ["lowercase", "uppercase", "titlecase"] {
+                let table = find(tables::UNICODE_PROPERTIES, name).expect("a property");
+                set.union(&CharSet::from_table(table));
+            }
+            set
+        }
+    }
+}
+
+fn resolve(name: &str, unicode: bool) -> Option<(Property, Ranges)> {
     if let Some((key, value)) = name.split_once('=') {
         return match key.to_ascii_lowercase().as_str() {
-            "general_category" | "gc" => find(tables::GC_VALUES, value)
-                .and_then(|category| find(tables::GENERAL_CATEGORIES, category))
-                .map(CharSet::from_table),
-            "script" | "sc" => script(value),
-            "block" | "blk" => block(value),
+            "general_category" | "gc" => {
+                find(tables::GC_VALUES, value).and_then(category_named)
+            }
+            "script" | "sc" => script(value).map(other),
+            "block" | "blk" => block(value).map(other),
             _ => None,
         };
     }
     if let Some(rest) = name.strip_prefix("In") {
-        return block(rest);
+        return block(rest).map(other);
     }
     if let Some(rest) = name.strip_prefix("Is") {
-        return find(tables::UNICODE_PROPERTIES, &rest.to_ascii_lowercase())
-            .map(CharSet::from_table)
+        let lower = rest.to_ascii_lowercase();
+        let property = match lower.as_str() {
+            "lower" | "lowercase" | "upper" | "uppercase" | "titlecase" => {
+                Property::Cased(Case::Property)
+            }
+            _ => Property::Other,
+        };
+        return find(tables::UNICODE_PROPERTIES, &lower)
+            .map(|set| (property, set))
             .or_else(|| unprefixed(rest, unicode))
-            .or_else(|| script(rest));
+            .or_else(|| script(rest).map(other));
     }
     unprefixed(name, unicode)
 }
 
-fn unprefixed(name: &str, unicode: bool) -> Option<CharSet> {
-    if name == "all" {
-        return Some(CharSet::all());
-    }
-    posix(name, unicode)
-        .or_else(|| java(name))
-        .or_else(|| find(tables::GENERAL_CATEGORIES, name))
-        .map(CharSet::from_table)
+fn other(set: Ranges) -> (Property, Ranges) {
+    (Property::Other, set)
 }
 
-fn script(name: &str) -> Option<CharSet> {
+fn category_named(name: &str) -> Option<(Property, Ranges)> {
+    let set = find(tables::GENERAL_CATEGORIES, name)?;
+    let property = match name {
+        "Lu" | "Ll" | "Lt" => Property::Cased(Case::Category),
+        _ => Property::Other,
+    };
+    Some((property, set))
+}
+
+fn unprefixed(name: &str, unicode: bool) -> Option<(Property, Ranges)> {
+    if name == "all" {
+        return Some(other(ALL));
+    }
+    if let Some(set) = posix(name, unicode) {
+        let property = match name {
+            "Lower" | "Upper" if unicode => Property::Cased(Case::Property),
+            "Lower" | "Upper" => Property::Cased(Case::Posix),
+            _ => Property::Other,
+        };
+        return Some((property, set));
+    }
+    if let Some(set) = java(name) {
+        let property = match name {
+            "javaLowerCase" | "javaUpperCase" | "javaTitleCase" => {
+                Property::Cased(Case::Property)
+            }
+            _ => Property::Other,
+        };
+        return Some((property, set));
+    }
+    category_named(name)
+}
+
+const ALL: Ranges = &[(0, 0x10FFFF)];
+
+fn script(name: &str) -> Option<Ranges> {
     named(tables::SCRIPT_NAMES, tables::SCRIPTS, name)
 }
 
-fn block(name: &str) -> Option<CharSet> {
+fn block(name: &str) -> Option<Ranges> {
     named(tables::BLOCK_NAMES, tables::BLOCKS, name)
 }
 
 /// Looks up a script or block, whose names Java accepts in any case.
-fn named(names: &[(&str, &str)], sets: &[(&str, Ranges)], name: &str) -> Option<CharSet> {
+fn named(names: &[(&str, &str)], sets: &[(&str, Ranges)], name: &str) -> Option<Ranges> {
     let canonical = find(names, &name.to_ascii_uppercase())?;
-    find(sets, canonical).map(CharSet::from_table)
+    find(sets, canonical)
 }
 
 /// Looks up `name` in a table sorted by name.

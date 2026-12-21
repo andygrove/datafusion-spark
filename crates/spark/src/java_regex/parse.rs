@@ -8,6 +8,7 @@
 //! `tests/java_regex`. No JDK source code was consulted, as its license is incompatible.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::java_regex::Error;
 use crate::java_regex::ast::{Assertion, Look, Node};
@@ -16,7 +17,7 @@ use crate::java_regex::{property, tables};
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// How deeply groups and classes may nest.
+/// How deeply groups and classes may nest. Java allows more, but fancy-regex doesn't.
 const MAX_DEPTH: usize = 64;
 
 const CASE_INSENSITIVE: u32 = 1;
@@ -81,6 +82,10 @@ fn unsupported(feature: &str) -> Error {
     Error::Unsupported(feature.to_string())
 }
 
+fn too_deep() -> Error {
+    unsupported("a pattern nested this deeply")
+}
+
 /// A node that never matches.
 fn never() -> Node {
     Node::Class(CharSet::new())
@@ -103,21 +108,132 @@ fn resolve_backrefs(node: &mut Node, groups: usize) {
     }
 }
 
-/// Whether Java can tell how long a lookbehind's body is at most. It can't with a
-/// backreference, or an unbounded repeat of more than one character.
-fn has_obvious_max_length(node: &Node) -> bool {
-    match node {
-        Node::Backref { .. } => false,
-        Node::Repeat { node, hi, .. } => {
-            (*hi != usize::MAX || node.is_single_char()) && has_obvious_max_length(node)
-        }
-        Node::Concat(nodes) | Node::Alt(nodes) => {
-            nodes.iter().all(has_obvious_max_length)
-        }
-        Node::Group(node) | Node::Atomic(node) => has_obvious_max_length(node),
-        // a lookahead inside matches nothing, so it doesn't add to the length
-        _ => true,
+/// What Java works out about the length of a pattern, which decides whether a lookbehind
+/// has "an obvious maximum length", and whether a repeat backtracks into its body.
+///
+/// The rules were found by testing. Java adds up the maximum length in 32-bit arithmetic
+/// that wraps around, and only a repeat of a group checks it for overflow. So `(?:abc)*`,
+/// with a maximum of `3 * i32::MAX`, has an obvious maximum length and `(?:ab)*` doesn't.
+#[derive(Debug, Clone, Copy)]
+struct Lengths {
+    /// The maximum length.
+    total: i32,
+    /// The maximum length since the last alternation or optional group, as Java checks what
+    /// follows those on its own.
+    max: i32,
+    /// Whether the maximum length is known.
+    valid: bool,
+    /// Whether the pattern always matches the same number of characters, as far as Java can
+    /// tell. Java counts `\R` as fixed, though it matches one or two characters.
+    fixed: bool,
+}
+
+impl Lengths {
+    fn of(node: &Node) -> Self {
+        let mut lengths = Lengths {
+            total: 0,
+            max: 0,
+            valid: true,
+            fixed: true,
+        };
+        lengths.add(node);
+        lengths
     }
+
+    fn add_length(&mut self, length: i32) {
+        self.total = self.total.wrapping_add(length);
+        self.max = self.max.wrapping_add(length);
+    }
+
+    fn add(&mut self, node: &Node) {
+        match node {
+            Node::Char(_) | Node::Class(_) => self.add_length(1),
+            Node::LineBreak => self.add_length(2),
+            Node::Backref { .. } => self.valid = false,
+            Node::Group(node) | Node::Atomic(node) => self.add(node),
+            Node::Concat(nodes) => nodes.iter().for_each(|node| self.add(node)),
+            Node::Alt(nodes) => {
+                let branches: Vec<Lengths> = nodes.iter().map(Lengths::of).collect();
+                self.valid &= branches.iter().all(|b| b.valid);
+                let longest = branches.iter().map(|b| b.total).max().unwrap_or(0);
+                self.total = self.total.wrapping_add(longest);
+                self.max = 0;
+                self.fixed = false;
+            }
+            Node::Repeat {
+                node,
+                lo,
+                hi,
+                of_group,
+                ..
+            } => {
+                let count = i32::try_from(*hi).unwrap_or(i32::MAX);
+                let body = Lengths::of(node);
+                if node.is_single_char() && !of_group {
+                    self.add_length(count);
+                } else if (*lo, *hi) == (0, 1) {
+                    self.valid &= body.valid;
+                    if *of_group {
+                        // an optional group is an alternation for Java
+                        self.total = self.total.wrapping_add(body.total.max(0));
+                        self.max = 0;
+                    } else {
+                        self.add_length(body.total);
+                    }
+                } else {
+                    let max = self.max.wrapping_add(body.max.wrapping_mul(count));
+                    self.valid &= body.valid && body.fixed && max >= self.max;
+                    self.max = max;
+                    self.total = self.total.wrapping_add(body.total.wrapping_mul(count));
+                }
+                self.fixed &= body.fixed && lo == hi;
+            }
+            // a lookaround inside matches nothing, so it doesn't add to the length
+            Node::Empty | Node::Look(..) | Node::Assertion(_) => {}
+        }
+    }
+}
+
+/// A lookbehind, which Java runs from the shortest length to its maximum length. When the
+/// maximum has wrapped around to `i32::MIN + k`, Java's search only reaches back when it is
+/// at least `k` UTF-16 units into the text, here approximated by `k` characters.
+fn lookbehind(ix: usize, look: Look, child: Node) -> Result<Node> {
+    let lengths = Lengths::of(&child);
+    if !lengths.valid {
+        return Err(error(
+            ix,
+            "Look-behind group does not have an obvious maximum length",
+        ));
+    }
+    let node = Node::Look(look, Box::new(child));
+    if lengths.total >= 0 {
+        return Ok(node);
+    }
+    let k = i64::from(lengths.total) - i64::from(i32::MIN);
+    // no text is that long
+    if k >= 1 << 30 {
+        return Ok(match look {
+            Look::BehindNeg => Node::Empty,
+            _ => never(),
+        });
+    }
+    if k == 0 {
+        return Ok(node);
+    }
+    let far_enough = Node::Repeat {
+        node: Box::new(Node::Class(CharSet::from_range(0, 0x10FFFF))),
+        lo: k as usize,
+        hi: k as usize,
+        greedy: true,
+        of_group: false,
+    };
+    Ok(match look {
+        Look::BehindNeg => Node::Alt(vec![
+            Node::Look(Look::BehindNeg, Box::new(far_enough)),
+            node,
+        ]),
+        _ => Node::Concat(vec![Node::Look(Look::Behind, Box::new(far_enough)), node]),
+    })
 }
 
 struct Parser<'a> {
@@ -131,8 +247,19 @@ struct Parser<'a> {
 
 /// One item of a character class.
 enum ClassItem {
-    Char(char),
+    /// A code point, which can be a lone surrogate.
+    Char(u32),
     Set(CharSet),
+}
+
+/// How an atom was written, which matters when it is repeated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomKind {
+    /// A capturing group.
+    Capture,
+    /// Any other group.
+    Group,
+    Other,
 }
 
 impl Parser<'_> {
@@ -141,7 +268,7 @@ impl Parser<'_> {
     }
 
     fn unicode_case(&self) -> bool {
-        self.flag(UNICODE_CASE) || self.flag(UNICODE_CHARACTER_CLASS)
+        self.flag(UNICODE_CASE)
     }
 
     fn case_pairs(&self) -> &'static [(u32, u32)] {
@@ -180,6 +307,34 @@ impl Parser<'_> {
         ix
     }
 
+    /// Reads up to `max` digits in `radix` at `ix`, returning each with the position after
+    /// it. With the `x` flag, Java skips spaces between the digits, and before the first one
+    /// if `skip_first`.
+    fn digits(
+        &self,
+        mut ix: usize,
+        radix: u32,
+        max: usize,
+        skip_first: bool,
+    ) -> Vec<(u32, usize)> {
+        let mut digits = Vec::new();
+        while digits.len() < max {
+            let at = if digits.is_empty() && !skip_first {
+                ix
+            } else {
+                self.skip_space(ix)
+            };
+            match self.peek(at).and_then(|c| c.to_digit(radix)) {
+                Some(d) => {
+                    ix = at + 1;
+                    digits.push((d, ix));
+                }
+                None => break,
+            }
+        }
+        digits
+    }
+
     /// Adds the case variants of the characters in `set`, if matching is case-insensitive.
     fn fold_case(&self, set: &mut CharSet) {
         if self.flag(CASE_INSENSITIVE) {
@@ -195,6 +350,68 @@ impl Parser<'_> {
         } else {
             Node::Char(c)
         }
+    }
+
+    /// A literal given by its code point. A lone surrogate can't occur in UTF-8 text, so it
+    /// never matches.
+    fn literal_code_point(&self, c: u32) -> Node {
+        char::from_u32(c).map_or_else(never, |c| self.literal(c))
+    }
+
+    /// The set for a single character in a class.
+    fn class_char(&self, c: u32) -> CharSet {
+        let mut set = CharSet::from_range(c, c);
+        self.fold_case(&mut set);
+        set
+    }
+
+    /// The set for the range `lo-hi` in a class. With `(?iu)`, Java matches a character if
+    /// it, its upper case, its lower case, or the lower case of its upper case is in the
+    /// range, which isn't the same as adding the case variants of the characters in the
+    /// range, as it does for a single character.
+    fn class_range_set(&self, lo: u32, hi: u32) -> CharSet {
+        let mut set = CharSet::from_range(lo, hi);
+        if !self.flag(CASE_INSENSITIVE) {
+            return set;
+        }
+        if !self.unicode_case() {
+            set.add_case_variants(tables::CASEI_ASCII);
+            return set;
+        }
+        static CASED: LazyLock<Vec<[u32; 4]>> = LazyLock::new(|| {
+            let map = |table: &[(u32, u32)], c: u32| match table
+                .binary_search_by_key(&c, |&(from, _)| from)
+            {
+                Ok(i) => table[i].1,
+                Err(_) => c,
+            };
+            let mut cased: Vec<u32> = (tables::TO_UPPER.iter())
+                .chain(tables::TO_LOWER)
+                .map(|&(c, _)| c)
+                .collect();
+            cased.sort_unstable();
+            cased.dedup();
+            cased
+                .into_iter()
+                .map(|c| {
+                    let upper = map(tables::TO_UPPER, c);
+                    [
+                        c,
+                        upper,
+                        map(tables::TO_LOWER, c),
+                        map(tables::TO_LOWER, upper),
+                    ]
+                })
+                .collect()
+        });
+        let range = lo..=hi;
+        let variants: Vec<(u32, u32)> = CASED
+            .iter()
+            .filter(|mappings| mappings[1..].iter().any(|m| range.contains(m)))
+            .map(|mappings| (mappings[0], mappings[0]))
+            .collect();
+        set.union(&CharSet::from_table(&variants));
+        set
     }
 
     /// The text quoted by a `\Q` at `ix`, which runs to the next `\E` or the end of the
@@ -237,7 +454,8 @@ impl Parser<'_> {
                 ix = next;
                 match children.pop() {
                     Some(last) => {
-                        let (next, last) = self.parse_quantifier(ix, last)?;
+                        let (next, last) =
+                            self.parse_quantifier(ix, last, AtomKind::Other)?;
                         ix = next;
                         children.push(last);
                     }
@@ -246,7 +464,7 @@ impl Parser<'_> {
                 continue;
             }
             let (next, piece) = match self.parse_atom(ix, depth)? {
-                (next, Some(atom)) => self.parse_quantifier(next, atom)?,
+                (next, Some((atom, kind))) => self.parse_quantifier(next, atom, kind)?,
                 (next, None) => {
                     self.no_quantifier(next)?;
                     (next, Node::Empty)
@@ -282,7 +500,12 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_quantifier(&mut self, ix: usize, atom: Node) -> Result<(usize, Node)> {
+    fn parse_quantifier(
+        &mut self,
+        ix: usize,
+        atom: Node,
+        kind: AtomKind,
+    ) -> Result<(usize, Node)> {
         let ix = self.skip_space(ix);
         let (ix, lo, hi) = match self.byte(ix) {
             Some(b'?') => (ix + 1, 0, 1),
@@ -297,25 +520,48 @@ impl Parser<'_> {
             Some(b'+') => (ix + 1, true, true),
             _ => (ix, true, false),
         };
-        // Java parses a counted repeat right after a quantifier, and then ignores it.
+        // Java parses a counted repeat right after a quantifier, with a `?` or `+` after it,
+        // and then ignores them.
         while self.byte(self.skip_space(ix)) == Some(b'{') {
-            ix = self.parse_braces(self.skip_space(ix))?.0;
+            ix = self.skip_space(self.parse_braces(self.skip_space(ix))?.0);
+            if matches!(self.byte(ix), Some(b'?' | b'+')) {
+                ix += 1;
+            }
         }
         self.no_quantifier(ix)?;
+        let of_group = kind != AtomKind::Other;
         let node = if atom.is_zero_width() {
             // A zero-width expression matches the same however often it is repeated.
-            match (atom, lo) {
-                (Node::Empty, _) => Node::Empty,
-                (atom, 0) if greedy => Node::Alt(vec![atom, Node::Empty]),
-                (atom, 0) => Node::Alt(vec![Node::Empty, atom]),
-                (atom, _) => atom,
+            match (atom, lo, hi) {
+                (Node::Empty, ..) | (_, _, 0) => Node::Empty,
+                (atom, 0, _) if !greedy => Node::Alt(vec![Node::Empty, atom]),
+                // Java runs a capturing group that may repeat more than once, but doesn't
+                // set it
+                (Node::Group(body), 0, 2..) if kind == AtomKind::Capture => {
+                    Node::Concat(vec![
+                        Node::Alt(vec![Node::Group(Box::new(never())), Node::Empty]),
+                        Node::Alt(vec![*body, Node::Empty]),
+                    ])
+                }
+                (atom, 0, _) => Node::Alt(vec![atom, Node::Empty]),
+                (atom, ..) => atom,
             }
         } else {
+            // Java doesn't backtrack into a body with a fixed length, which only makes a
+            // difference with `\R`. An optional group is an alternation, which does.
+            let fixed = !(of_group && (lo, hi) == (0, 1))
+                && atom.any(&|n| matches!(n, Node::LineBreak))
+                && Lengths::of(&atom).fixed;
             Node::Repeat {
-                node: Box::new(atom),
+                node: Box::new(if fixed {
+                    Node::Atomic(Box::new(atom))
+                } else {
+                    atom
+                }),
                 lo,
                 hi,
                 greedy,
+                of_group,
             }
         };
         let node = if possessive {
@@ -330,39 +576,32 @@ impl Parser<'_> {
     fn parse_braces(&self, start: usize) -> Result<(usize, usize, usize)> {
         // With the `x` flag Java skips spaces in the braces, except before the first number.
         let number = |ix: usize, skip_space: bool| -> Result<Option<(usize, usize)>> {
-            let ix = if skip_space { self.skip_space(ix) } else { ix };
-            let digits = self.re[ix..].bytes().take_while(u8::is_ascii_digit).count();
-            if digits == 0 {
+            let digits = self.digits(ix, 10, usize::MAX, skip_space);
+            let Some(&(_, end)) = digits.last() else {
                 return Ok(None);
-            }
-            match self.re[ix..ix + digits].parse::<u32>() {
-                Ok(n) if n <= i32::MAX as u32 => Ok(Some((ix + digits, n as usize))),
+            };
+            let n = digits
+                .iter()
+                .fold(0u64, |n, &(d, _)| (n * 10 + u64::from(d)).min(1 << 32));
+            match usize::try_from(n) {
+                Ok(n) if n <= i32::MAX as usize => Ok(Some((end, n))),
                 _ => Err(error(ix, "Illegal repetition range")),
             }
         };
         let Some((ix, lo)) = number(start + 1, false)? else {
             return Err(error(start, "Illegal repetition"));
         };
-        let mut ix = self.skip_space(ix);
-        let hi = match self.byte(ix) {
-            Some(b'}') => lo,
+        let ix = self.skip_space(ix);
+        let (ix, hi) = match self.byte(ix) {
+            Some(b'}') => (ix, lo),
             Some(b',') => match number(ix + 1, true)? {
-                Some((next, hi)) => {
-                    ix = next;
-                    hi
-                }
-                None => {
-                    ix += 1;
-                    usize::MAX
-                }
+                Some((next, hi)) => (self.skip_space(next), hi),
+                None => (self.skip_space(ix + 1), usize::MAX),
             },
             _ => return Err(error(ix, "Unclosed counted closure")),
         };
-        if hi != lo {
-            ix = self.skip_space(ix);
-            if self.byte(ix) != Some(b'}') {
-                return Err(error(ix, "Unclosed counted closure"));
-            }
+        if self.byte(ix) != Some(b'}') {
+            return Err(error(ix, "Unclosed counted closure"));
         }
         if hi < lo {
             return Err(error(start, "Illegal repetition range"));
@@ -372,7 +611,11 @@ impl Parser<'_> {
 
     /// Parses one atom, or `None` for something that matches nothing and can't be
     /// repeated, like `(?i)`.
-    fn parse_atom(&mut self, ix: usize, depth: usize) -> Result<(usize, Option<Node>)> {
+    fn parse_atom(
+        &mut self,
+        ix: usize,
+        depth: usize,
+    ) -> Result<(usize, Option<(Node, AtomKind)>)> {
         let c = self.peek(ix).unwrap();
         let next = ix + c.len_utf8();
         let (next, node) = match c {
@@ -421,40 +664,53 @@ impl Parser<'_> {
             '{' => return Err(error(ix, "Illegal repetition")),
             c => (next, self.literal(c)),
         };
-        Ok((next, Some(node)))
+        Ok((next, Some((node, AtomKind::Other))))
     }
 
-    fn parse_group(&mut self, ix: usize, depth: usize) -> Result<(usize, Option<Node>)> {
+    fn parse_group(
+        &mut self,
+        ix: usize,
+        depth: usize,
+    ) -> Result<(usize, Option<(Node, AtomKind)>)> {
         let depth = depth + 1;
         if depth >= MAX_DEPTH {
-            return Err(error(ix, "Pattern is nested too deeply"));
+            return Err(too_deep());
         }
         let saved_flags = self.flags;
-        let rest = &self.re[ix + 1..];
         enum Kind {
             Capture(Option<String>),
             NonCapture,
             Atomic,
             Look(Look),
         }
-        let at = ix + 2;
-        let (body, kind) = match rest.as_bytes() {
-            [b'?', b':', ..] => (at + 1, Kind::NonCapture),
-            [b'?', b'>', ..] => (at + 1, Kind::Atomic),
-            [b'?', b'=', ..] => (at + 1, Kind::Look(Look::Ahead)),
-            [b'?', b'!', ..] => (at + 1, Kind::Look(Look::AheadNeg)),
-            [b'?', b'<', b'=', ..] => (at + 2, Kind::Look(Look::Behind)),
-            [b'?', b'<', b'!', ..] => (at + 2, Kind::Look(Look::BehindNeg)),
-            [b'?', b'<', ..] => {
-                let (end, name) = self.parse_group_name(at + 1)?;
-                (end, Kind::Capture(Some(name)))
+        // With the `x` flag, Java skips spaces before the `?`, and after a `<`
+        let question = self.skip_space(ix + 1);
+        let (body, kind) = if self.byte(question) == Some(b'?') {
+            let at = question + 1;
+            match self.byte(at) {
+                Some(b':') => (at + 1, Kind::NonCapture),
+                Some(b'>') => (at + 1, Kind::Atomic),
+                Some(b'=') => (at + 1, Kind::Look(Look::Ahead)),
+                Some(b'!') => (at + 1, Kind::Look(Look::AheadNeg)),
+                Some(b'<') => {
+                    let after = self.skip_space(at + 1);
+                    match self.byte(after) {
+                        Some(b'=') => (after + 1, Kind::Look(Look::Behind)),
+                        Some(b'!') => (after + 1, Kind::Look(Look::BehindNeg)),
+                        _ => {
+                            let (end, name) = self.parse_group_name(after)?;
+                            (end, Kind::Capture(Some(name)))
+                        }
+                    }
+                }
+                _ => match self.parse_flags(at)? {
+                    // `(?flags)` changes the flags for the rest of the enclosing group
+                    (end, false) => return Ok((end, None)),
+                    (end, true) => (end, Kind::NonCapture),
+                },
             }
-            [b'?', ..] => match self.parse_flags(at)? {
-                // `(?flags)` changes the flags for the rest of the enclosing group
-                (end, false) => return Ok((end, None)),
-                (end, true) => (end, Kind::NonCapture),
-            },
-            _ => (ix + 1, Kind::Capture(None)),
+        } else {
+            (ix + 1, Kind::Capture(None))
         };
 
         if let Kind::Capture(ref name) = kind {
@@ -473,44 +729,43 @@ impl Parser<'_> {
         if self.byte(end) != Some(b')') {
             return Err(error(end, "Unclosed group"));
         }
-        if matches!(kind, Kind::Look(Look::Behind | Look::BehindNeg))
-            && !has_obvious_max_length(&child)
-        {
-            return Err(error(
-                ix,
-                "Look-behind group does not have an obvious maximum length",
-            ));
-        }
         self.flags = saved_flags;
         let node = match kind {
-            Kind::Capture(_) => Node::Group(Box::new(child)),
-            Kind::NonCapture => child,
-            Kind::Atomic => Node::Atomic(Box::new(child)),
-            Kind::Look(look) => Node::Look(look, Box::new(child)),
+            Kind::Capture(_) => (Node::Group(Box::new(child)), AtomKind::Capture),
+            Kind::NonCapture => (child, AtomKind::Group),
+            Kind::Atomic => (Node::Atomic(Box::new(child)), AtomKind::Group),
+            Kind::Look(look @ (Look::Behind | Look::BehindNeg)) => {
+                (lookbehind(ix, look, child)?, AtomKind::Group)
+            }
+            Kind::Look(look) => (Node::Look(look, Box::new(child)), AtomKind::Group),
         };
         Ok((end + 1, Some(node)))
     }
 
-    /// Parses a group name after `(?<`, returning the position after the `>`.
+    /// Parses a group name after `(?<`, returning the position after the `>`. With the `x`
+    /// flag, Java skips spaces in the name.
     fn parse_group_name(&self, ix: usize) -> Result<(usize, String)> {
-        let bytes = self.re.as_bytes();
-        if !matches!(bytes.get(ix), Some(b) if b.is_ascii_alphabetic()) {
+        let mut at = self.skip_space(ix);
+        if !matches!(self.byte(at), Some(b) if b.is_ascii_alphabetic()) {
             return Err(error(
-                ix,
+                at,
                 "capturing group name does not start with a Latin letter",
             ));
         }
-        let len = bytes[ix..]
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
-        if bytes.get(ix + len) != Some(&b'>') {
-            return Err(error(
-                ix + len,
-                "named capturing group is missing trailing '>'",
-            ));
+        let mut name = String::new();
+        loop {
+            match self.byte(at) {
+                Some(b) if b.is_ascii_alphanumeric() => name.push(char::from(b)),
+                Some(b'>') => return Ok((at + 1, name)),
+                _ => {
+                    return Err(error(
+                        at,
+                        "named capturing group is missing trailing '>'",
+                    ));
+                }
+            }
+            at = self.skip_space(at + 1);
         }
-        Ok((ix + len + 1, self.re[ix..ix + len].to_string()))
     }
 
     /// Parses inline flags starting after `(?`. Returns the position after the closing `)` or
@@ -518,6 +773,7 @@ impl Parser<'_> {
     fn parse_flags(&mut self, mut ix: usize) -> Result<(usize, bool)> {
         let mut negate = false;
         loop {
+            ix = self.skip_space(ix);
             let Some(c) = self.peek(ix) else {
                 return Err(error(ix, "Unknown inline modifier"));
             };
@@ -528,7 +784,8 @@ impl Parser<'_> {
                 'u' => UNICODE_CASE,
                 'x' => COMMENTS,
                 'd' => UNIX_LINES,
-                'U' => UNICODE_CHARACTER_CLASS,
+                // `U` also turns Unicode case folding on and off
+                'U' => UNICODE_CHARACTER_CLASS | UNICODE_CASE,
                 'c' => return Err(unsupported("the CANON_EQ flag (?c)")),
                 '-' if !negate => {
                     negate = true;
@@ -580,13 +837,7 @@ impl Parser<'_> {
                 });
             }
             'G' => return assertion(Assertion::PreviousMatchEnd),
-            'R' => {
-                let set = CharSet::from_chars([
-                    '\n', '\u{B}', '\u{C}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
-                ]);
-                let crlf = Node::Concat(vec![Node::Char('\r'), Node::Char('\n')]);
-                return Ok((after, Node::Alt(vec![crlf, Node::Class(set)])));
-            }
+            'R' => return Ok((after, Node::LineBreak)),
             'X' => return Err(unsupported("grapheme clusters \\X")),
             _ => {}
         }
@@ -594,7 +845,7 @@ impl Parser<'_> {
         Ok((
             next,
             match item {
-                ClassItem::Char(c) => self.literal(c),
+                ClassItem::Char(c) => self.literal_code_point(c),
                 ClassItem::Set(set) => Node::Class(set),
             },
         ))
@@ -603,22 +854,21 @@ impl Parser<'_> {
     /// Parses `\` followed by digits as a backreference. Java reads as many digits as still
     /// name a group that has been opened, and always at least the first one.
     fn parse_backref(&mut self, ix: usize) -> Result<(usize, Node)> {
-        let bytes = self.re.as_bytes();
-        let mut group = usize::from(bytes[ix] - b'0');
-        let mut end = ix + 1;
-        while let Some(d) = bytes.get(end).filter(|b| b.is_ascii_digit()) {
-            let longer = group * 10 + usize::from(d - b'0');
-            if longer > self.groups {
+        let mut group = 0;
+        let mut end = ix;
+        for (d, next) in self.digits(ix, 10, usize::MAX, false) {
+            let longer = group * 10 + d as usize;
+            if end > ix && longer > self.groups {
                 break;
             }
             group = longer;
-            end += 1;
+            end = next;
         }
         Ok((end, self.backref(group)?))
     }
 
     fn parse_named_backref(&mut self, ix: usize) -> Result<(usize, Node)> {
-        let start = ix + 2;
+        let start = self.skip_space(ix + 2);
         if self.byte(start) != Some(b'<') {
             return Err(error(
                 start,
@@ -665,7 +915,7 @@ impl Parser<'_> {
             return Err(error(ix, "Unexpected internal error"));
         };
         let after = ix + 1 + c.len_utf8();
-        let ch = |c: char| Ok((after, ClassItem::Char(c)));
+        let ch = |c: char| Ok((after, ClassItem::Char(c as u32)));
         let set = |table: &[(u32, u32)], negated: bool| {
             let mut set = CharSet::from_table(table);
             if negated {
@@ -690,10 +940,10 @@ impl Parser<'_> {
             '0' => self.parse_octal(ix),
             'x' => self.parse_hex(ix),
             'u' => self.parse_unicode_escape(ix),
-            'c' => match self.peek(after) {
+            'c' => match self.peek(self.skip_space(after)) {
                 Some(x) => Ok((
-                    after + x.len_utf8(),
-                    ClassItem::Char(char::from_u32(x as u32 ^ 0x40).unwrap_or(x)),
+                    self.skip_space(after) + x.len_utf8(),
+                    ClassItem::Char(x as u32 ^ 0x40),
                 )),
                 None => Err(error(ix, "Illegal control escape sequence")),
             },
@@ -713,106 +963,95 @@ impl Parser<'_> {
 
     /// `\0n`, `\0nn` or `\0mnn` with octal digits, where `m` is at most 3.
     fn parse_octal(&self, ix: usize) -> Result<(usize, ClassItem)> {
-        let start = ix + 2;
-        let digits: Vec<u32> = self.re[start..]
-            .bytes()
-            .take(3)
-            .take_while(|b| (b'0'..=b'7').contains(b))
-            .map(|b| u32::from(b - b'0'))
-            .collect();
+        let digits = self.digits(ix + 2, 8, 3, true);
         let n = match digits.as_slice() {
             [] => return Err(error(ix, "Illegal octal escape sequence")),
-            [m, ..] if digits.len() == 3 && *m > 3 => 2,
+            [(m, _), ..] if digits.len() == 3 && *m > 3 => 2,
             _ => digits.len(),
         };
-        let value = digits[..n].iter().fold(0, |acc, d| acc * 8 + d);
-        Ok((start + n, ClassItem::Char(char::from_u32(value).unwrap())))
+        let value = digits[..n].iter().fold(0, |acc, (d, _)| acc * 8 + d);
+        Ok((digits[n - 1].1, ClassItem::Char(value)))
     }
 
     /// `\xhh` or `\x{h...h}`.
     fn parse_hex(&self, ix: usize) -> Result<(usize, ClassItem)> {
-        let start = ix + 2;
-        let rest = &self.re[start..];
-        let (end, value) = if let Some(body) = rest.strip_prefix('{') {
-            let len = body.bytes().take_while(u8::is_ascii_hexdigit).count();
-            if len == 0 || body.as_bytes().get(len) != Some(&b'}') {
+        let value = |digits: &[(u32, usize)]| {
+            digits
+                .iter()
+                .fold(0u32, |v, &(d, _)| v.saturating_mul(16).saturating_add(d))
+        };
+        let brace = self.skip_space(ix + 2);
+        if self.byte(brace) == Some(b'{') {
+            let digits = self.digits(brace + 1, 16, usize::MAX, true);
+            let close = digits.last().map(|&(_, end)| self.skip_space(end));
+            let Some(close) = close.filter(|&close| self.byte(close) == Some(b'}'))
+            else {
                 return Err(error(ix, "Unclosed hexadecimal escape sequence"));
-            }
-            match u32::from_str_radix(&body[..len], 16) {
-                Ok(v) if v <= 0x10FFFF => (start + len + 2, v),
-                _ => return Err(error(ix, "Hexadecimal codepoint is too big")),
+            };
+            match value(&digits) {
+                v if v <= 0x10FFFF => Ok((close + 1, ClassItem::Char(v))),
+                _ => Err(error(ix, "Hexadecimal codepoint is too big")),
             }
         } else {
-            match rest.get(..2) {
-                Some(h) if h.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                    (start + 2, u32::from_str_radix(h, 16).unwrap())
-                }
-                _ => return Err(error(ix, "Illegal hexadecimal escape sequence")),
+            match self.digits(ix + 2, 16, 2, true).as_slice() {
+                digits @ [_, (_, end)] => Ok((*end, ClassItem::Char(value(digits)))),
+                _ => Err(error(ix, "Illegal hexadecimal escape sequence")),
             }
-        };
-        Ok((end, self.code_point(value)))
+        }
     }
 
     /// `\uhhhh`. Java combines a high surrogate escape followed by a low surrogate escape into
     /// one character.
     fn parse_unicode_escape(&self, ix: usize) -> Result<(usize, ClassItem)> {
-        let four = |at: usize| -> Option<u32> {
-            let h = self.re.get(at..at + 4)?;
-            if h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                u32::from_str_radix(h, 16).ok()
-            } else {
-                None
+        let four = |at: usize| -> Option<(usize, u32)> {
+            match self.digits(at, 16, 4, true).as_slice() {
+                digits @ [.., (_, end)] if digits.len() == 4 => {
+                    Some((*end, digits.iter().fold(0, |v, &(d, _)| v * 16 + d)))
+                }
+                _ => None,
             }
         };
-        let Some(value) = four(ix + 2) else {
+        let Some((end, value)) = four(ix + 2) else {
             return Err(error(ix, "Illegal Unicode escape sequence"));
         };
-        let end = ix + 6;
         if (0xD800..0xDC00).contains(&value)
             && self.re[end..].starts_with("\\u")
-            && let Some(low @ 0xDC00..=0xDFFF) = four(end + 2)
+            && let Some((next, low @ 0xDC00..=0xDFFF)) = four(end + 2)
         {
             let c = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
-            return Ok((end + 6, self.code_point(c)));
+            return Ok((next, ClassItem::Char(c)));
         }
-        Ok((end, self.code_point(value)))
-    }
-
-    /// A character given by its code point. A lone surrogate can't occur in UTF-8 text, so it
-    /// becomes a set that never matches.
-    fn code_point(&self, value: u32) -> ClassItem {
-        match char::from_u32(value) {
-            Some(c) => ClassItem::Char(c),
-            None => ClassItem::Set(CharSet::new()),
-        }
+        Ok((end, ClassItem::Char(value)))
     }
 
     /// `\p{name}`, `\pL`, and their negations with `\P`.
     fn parse_property(&self, ix: usize, negated: bool) -> Result<(usize, ClassItem)> {
-        let start = ix + 2;
+        // With the `x` flag, Java skips spaces before the name, but not in it
+        let start = self.skip_space(ix + 2);
         let (end, name) = match self.peek(start) {
             Some('{') => {
-                let Some(len) = self.re[start + 1..].find('}') else {
+                let name = self.skip_space(start + 1);
+                let Some(len) = self.re[name..].find('}') else {
                     return Err(error(ix, "Unclosed character family"));
                 };
                 if len == 0 {
                     return Err(error(ix, "Empty character family"));
                 }
-                (start + len + 2, &self.re[start + 1..start + 1 + len])
+                (name + len + 1, &self.re[name..name + len])
             }
             Some(c) => (start + c.len_utf8(), &self.re[start..start + c.len_utf8()]),
             None => return Err(error(ix, "Illegal character family")),
         };
-        let Some(mut set) = property::lookup(name, self.flag(UNICODE_CHARACTER_CLASS))
-        else {
+        let Some(mut set) = property::lookup(
+            name,
+            self.flag(UNICODE_CHARACTER_CLASS),
+            self.flag(CASE_INSENSITIVE),
+        ) else {
             return Err(error(
                 ix,
                 &format!("Unknown character property name {{{name}}}"),
             ));
         };
-        // Unlike `\w` and the other predefined classes, a property gets the case variants of
-        // its characters, before it is negated.
-        self.fold_case(&mut set);
         if negated {
             set.negate();
         }
@@ -825,7 +1064,7 @@ impl Parser<'_> {
     fn parse_class(&self, ix: usize, depth: usize) -> Result<(usize, CharSet)> {
         let depth = depth + 1;
         if depth >= MAX_DEPTH {
-            return Err(error(ix, "Pattern is nested too deeply"));
+            return Err(too_deep());
         }
         let mut ix = ix + 1;
         let negated = self.byte(ix) == Some(b'^');
@@ -848,6 +1087,9 @@ impl Parser<'_> {
     /// `A&&B` is the intersection of `A` with everything after the `&&`, so `[a&&b&&c]` is
     /// `a ∩ (b ∩ c)`. A `&&` followed by `]` or `&` does nothing, so `[a&&&b]` is the union of
     /// `a`, `&` and `b`, unless nothing came before it either, which is an error.
+    ///
+    /// The characters in a `\Q...\E` are literals, but the last one can start a range and
+    /// the first one can end a range, as in `[\Qa\E-c]`.
     fn parse_class_body(
         &self,
         mut ix: usize,
@@ -855,57 +1097,76 @@ impl Parser<'_> {
         mut first: bool,
     ) -> Result<(usize, Option<CharSet>)> {
         let mut union: Option<CharSet> = None;
+        // the end of the quoted text, while in a `\Q...\E`
+        let mut quote: Option<usize> = None;
         loop {
-            ix = self.skip_space(ix);
-            let Some(c) = self.peek(ix) else {
-                return Err(error(ix, "Unclosed character class"));
-            };
-            let set = match c {
-                ']' if !first => return Ok((ix, union)),
-                '[' => {
-                    let (next, set) = self.parse_class(ix, depth)?;
-                    ix = next;
-                    set
+            let set = if let Some(end) = quote {
+                let c = self.peek(ix).expect("a quote isn't empty");
+                ix += c.len_utf8();
+                if ix < end {
+                    self.class_char(c as u32)
+                } else {
+                    ix = self.after_quote(end);
+                    quote = None;
+                    self.class_range(&mut ix, &mut quote, c as u32)?
                 }
-                '&' if self.re[ix..].starts_with("&&") => {
-                    let after = self.skip_space(ix + 2);
-                    if matches!(self.peek(after), Some(']' | '&')) {
-                        if union.is_none() {
-                            return Err(error(ix, "Bad class syntax"));
-                        }
-                        ix += 2;
-                        first = false;
-                        continue;
+            } else {
+                ix = self.skip_space(ix);
+                let Some(c) = self.peek(ix) else {
+                    return Err(error(ix, "Unclosed character class"));
+                };
+                match c {
+                    ']' if !first => return Ok((ix, union)),
+                    '[' => {
+                        let (next, set) = self.parse_class(ix, depth)?;
+                        ix = next;
+                        set
                     }
-                    let (end, right) = self.parse_class_body(ix + 2, depth, false)?;
-                    let set = match (union, right) {
-                        (Some(mut left), Some(right)) => {
-                            left.intersect(&right);
-                            Some(left)
+                    '&' if self.re[ix..].starts_with("&&") => {
+                        let after = self.skip_space(ix + 2);
+                        if matches!(self.peek(after), Some(']' | '&')) {
+                            if union.is_none() {
+                                return Err(error(ix, "Bad class syntax"));
+                            }
+                            ix += 2;
+                            first = false;
+                            continue;
                         }
-                        (left, None) => left,
-                        (None, right) => right,
-                    };
-                    return Ok((end, set));
-                }
-                '\\' if self.re[ix..].starts_with("\\Q") => {
-                    let (next, text) = self.quoted(ix);
-                    ix = next;
-                    let mut set = CharSet::from_chars(text.chars());
-                    self.fold_case(&mut set);
-                    set
-                }
-                '\\' => {
-                    let (next, item) = self.parse_class_escape(ix)?;
-                    ix = next;
-                    match item {
-                        ClassItem::Char(lo) => self.class_range(&mut ix, lo)?,
-                        ClassItem::Set(set) => set,
+                        let (end, right) = self.parse_class_body(ix + 2, depth, false)?;
+                        let set = match (union, right) {
+                            (Some(mut left), Some(right)) => {
+                                left.intersect(&right);
+                                Some(left)
+                            }
+                            (left, None) => left,
+                            (None, right) => right,
+                        };
+                        return Ok((end, set));
                     }
-                }
-                c => {
-                    ix += c.len_utf8();
-                    self.class_range(&mut ix, c)?
+                    '\\' => {
+                        if let Some((start, end)) = self.quote_at(ix) {
+                            // an empty quote changes nothing, not even `first`
+                            if start == end {
+                                ix = self.after_quote(end);
+                            } else {
+                                ix = start;
+                                quote = Some(end);
+                            }
+                            continue;
+                        }
+                        let (next, item) = self.parse_class_escape(ix)?;
+                        ix = next;
+                        match item {
+                            ClassItem::Char(lo) => {
+                                self.class_range(&mut ix, &mut quote, lo)?
+                            }
+                            ClassItem::Set(set) => set,
+                        }
+                    }
+                    c => {
+                        ix += c.len_utf8();
+                        self.class_range(&mut ix, &mut quote, c as u32)?
+                    }
                 }
             };
             first = false;
@@ -913,36 +1174,80 @@ impl Parser<'_> {
         }
     }
 
-    /// The set for the character `lo` in a class, which may be the start of a range.
-    fn class_range(&self, ix: &mut usize, lo: char) -> Result<CharSet> {
-        let (next, hi) = self.parse_range_end(*ix, lo)?;
-        *ix = next;
-        let mut set = CharSet::from_range(lo as u32, hi as u32);
-        self.fold_case(&mut set);
-        Ok(set)
+    /// The quoted text of a `\Q` at `ix`, as the positions where it starts and ends.
+    fn quote_at(&self, ix: usize) -> Option<(usize, usize)> {
+        if !self.re[ix..].starts_with("\\Q") {
+            return None;
+        }
+        let start = ix + 2;
+        let end = self.re[start..]
+            .find("\\E")
+            .map_or(self.re.len(), |len| start + len);
+        Some((start, end))
     }
 
-    /// After a character `lo` in a class, parses `-hi` if it is there.
-    fn parse_range_end(&self, ix: usize, lo: char) -> Result<(usize, char)> {
-        let dash = self.skip_space(ix);
-        if self.byte(dash) != Some(b'-') {
-            return Ok((ix, lo));
+    /// The position after the `\E` that ends quoted text at `end`.
+    fn after_quote(&self, end: usize) -> usize {
+        if self.re[end..].starts_with("\\E") {
+            end + 2
+        } else {
+            end
         }
-        let at = self.skip_space(dash + 1);
-        let hi = match self.peek(at) {
-            None | Some(']') | Some('[') => return Ok((ix, lo)),
-            Some('\\') => match self.parse_class_escape(at)? {
-                (next, ClassItem::Char(hi)) => (next, hi),
-                (_, ClassItem::Set(_)) => {
-                    return Err(error(at, "Illegal character range"));
+    }
+
+    /// Skips spaces with the `x` flag, and empty quotes.
+    fn skip_space_and_empty_quotes(&self, mut ix: usize) -> usize {
+        loop {
+            ix = self.skip_space(ix);
+            match self.quote_at(ix) {
+                Some((start, end)) if start == end => ix = self.after_quote(end),
+                _ => return ix,
+            }
+        }
+    }
+
+    /// The set for the character `lo` in a class, which may be the start of a range. If the
+    /// end of the range is the first character of a quote, `quote` is set to the rest of it.
+    fn class_range(
+        &self,
+        ix: &mut usize,
+        quote: &mut Option<usize>,
+        lo: u32,
+    ) -> Result<CharSet> {
+        let dash = self.skip_space_and_empty_quotes(*ix);
+        if self.byte(dash) != Some(b'-') {
+            return Ok(self.class_char(lo));
+        }
+        let at = self.skip_space_and_empty_quotes(dash + 1);
+        let (next, hi) = match self.peek(at) {
+            None | Some(']') | Some('[') => return Ok(self.class_char(lo)),
+            Some('&') if self.re[at..].starts_with("&&") => {
+                return Ok(self.class_char(lo));
+            }
+            Some('\\') => match self.quote_at(at) {
+                Some((start, end)) => {
+                    let hi = self.peek(start).expect("a quote isn't empty");
+                    let next = start + hi.len_utf8();
+                    if next < end {
+                        *quote = Some(end);
+                        (next, hi as u32)
+                    } else {
+                        (self.after_quote(end), hi as u32)
+                    }
                 }
+                None => match self.parse_class_escape(at)? {
+                    (next, ClassItem::Char(hi)) => (next, hi),
+                    (_, ClassItem::Set(_)) => {
+                        return Err(error(at, "Illegal character range"));
+                    }
+                },
             },
-            Some('&') if self.re[at..].starts_with("&&") => return Ok((ix, lo)),
-            Some(hi) => (at + hi.len_utf8(), hi),
+            Some(hi) => (at + hi.len_utf8(), hi as u32),
         };
-        if hi.1 < lo {
+        if hi < lo {
             return Err(error(at, "Illegal character range"));
         }
-        Ok(hi)
+        *ix = next;
+        Ok(self.class_range_set(lo, hi))
     }
 }

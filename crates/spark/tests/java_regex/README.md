@@ -52,7 +52,8 @@ group that didn't participate.
 ## Tables
 
 `oracle/Tables.java` generates `src/java_regex/tables.rs` the same way, by probing the JVM's `Pattern` and
-`Character` APIs, and checks the models in `src/java_regex/ast.rs` against the JVM while it runs. It takes a
+`Character` APIs, and checks the models of `\b` in `src/java_regex/ast.rs` and of case-insensitive ranges in
+`src/java_regex/parse.rs` against the JVM while it runs. It takes a
 list of Unicode block names as candidates for the names Java accepts, which Perl has for the
 Unicode version that JDK 17 uses:
 

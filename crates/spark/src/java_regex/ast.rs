@@ -12,7 +12,7 @@
 use std::fmt::Write;
 use std::sync::LazyLock;
 
-use crate::java_regex::charset::CharSet;
+use crate::java_regex::charset::{CharSet, NEVER};
 use crate::java_regex::tables;
 
 /// Repeats whose translation would be larger than this, counting characters and class
@@ -38,7 +38,12 @@ pub(crate) enum Node {
         /// `usize::MAX` for no upper limit.
         hi: usize,
         greedy: bool,
+        /// Whether the repeated atom was written as a group, like `(?:a)*` rather than `a*`,
+        /// which Java treats differently in a lookbehind.
+        of_group: bool,
     },
+    /// `\R`, a line break: `\r\n` or one of the vertical whitespace characters.
+    LineBreak,
     Backref {
         group: usize,
         case_insensitive: bool,
@@ -87,28 +92,32 @@ impl Node {
         }
     }
 
-    /// Whether the node is one character or class, possibly in groups.
+    /// Whether the node is one character or class.
     pub(crate) fn is_single_char(&self) -> bool {
-        match self {
-            Node::Char(_) | Node::Class(_) => true,
-            Node::Group(node) => node.is_single_char(),
-            _ => false,
-        }
+        matches!(self, Node::Char(_) | Node::Class(_))
+    }
+
+    /// Whether `f` holds for the node or any node inside it.
+    pub(crate) fn any(&self, f: &impl Fn(&Node) -> bool) -> bool {
+        f(self)
+            || match self {
+                Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().any(|n| n.any(f)),
+                Node::Group(node)
+                | Node::Atomic(node)
+                | Node::Look(_, node)
+                | Node::Repeat { node, .. } => node.any(f),
+                _ => false,
+            }
     }
 
     /// Whether the pattern has a `\b` or `\B`.
     pub(crate) fn has_word_boundary(&self) -> bool {
-        match self {
-            Node::Assertion(Assertion::WordBoundary { .. }) => true,
-            Node::Concat(nodes) | Node::Alt(nodes) => {
-                nodes.iter().any(Node::has_word_boundary)
-            }
-            Node::Group(node)
-            | Node::Atomic(node)
-            | Node::Look(_, node)
-            | Node::Repeat { node, .. } => node.has_word_boundary(),
-            _ => false,
-        }
+        self.any(&|n| matches!(n, Node::Assertion(Assertion::WordBoundary { .. })))
+    }
+
+    /// Whether the pattern has a `\G`.
+    pub(crate) fn has_previous_match_end(&self) -> bool {
+        self.any(&|n| matches!(n, Node::Assertion(Assertion::PreviousMatchEnd)))
     }
 
     /// Roughly how large the regex crate's program for the node would be.
@@ -119,6 +128,7 @@ impl Node {
                 nodes.iter().map(Node::size).fold(0, usize::saturating_add)
             }
             Node::Group(node) | Node::Atomic(node) | Node::Look(_, node) => node.size(),
+            Node::LineBreak => 3,
             Node::Repeat { node, lo, hi, .. } => {
                 let count = if *hi == usize::MAX { *lo } else { *hi };
                 count.max(1).saturating_mul(node.size())
@@ -129,7 +139,7 @@ impl Node {
 
     fn can_match_empty(&self) -> bool {
         match self {
-            Node::Char(_) | Node::Class(_) => false,
+            Node::Char(_) | Node::Class(_) | Node::LineBreak => false,
             Node::Concat(nodes) => nodes.iter().all(Node::can_match_empty),
             Node::Alt(nodes) => nodes.iter().any(Node::can_match_empty),
             Node::Group(node) | Node::Atomic(node) => node.can_match_empty(),
@@ -142,33 +152,11 @@ impl Node {
     }
 
     fn has_group(&self) -> bool {
-        match self {
-            Node::Group(_) => true,
-            Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().any(Node::has_group),
-            Node::Atomic(node) | Node::Look(_, node) | Node::Repeat { node, .. } => {
-                node.has_group()
-            }
-            _ => false,
-        }
+        self.any(&|n| matches!(n, Node::Group(_)))
     }
 
-    /// Whether the last character the node matches is never `\r`.
-    fn never_ends_with_cr(&self) -> bool {
-        match self {
-            Node::Char(c) => *c != '\r',
-            Node::Class(set) => !set.contains('\r'),
-            Node::Group(node) | Node::Atomic(node) => node.never_ends_with_cr(),
-            Node::Repeat { node, lo, .. } => *lo > 0 && node.never_ends_with_cr(),
-            Node::Concat(nodes) => nodes.last().is_some_and(Node::never_ends_with_cr),
-            Node::Alt(nodes) => nodes.iter().all(Node::never_ends_with_cr),
-            _ => false,
-        }
-    }
-
-    /// Writes the node as a fancy-regex pattern with the default flags. With `simple`, the
-    /// pattern only has to work on text where Java's `\b` is fancy-regex's, see
-    /// [`word_boundary_is_simple`].
-    pub(crate) fn translate(&self, out: &mut String, simple: bool) {
+    /// Writes the node as a fancy-regex pattern with the default flags.
+    pub(crate) fn translate(&self, out: &mut String, opts: Translation) {
         match self {
             Node::Empty => out.push_str("(?:)"),
             Node::Char(c) => push_char(out, *c),
@@ -177,17 +165,8 @@ impl Node {
                 None => out.push_str(&set.to_class()),
             },
             Node::Concat(nodes) => {
-                for (i, node) in nodes.iter().enumerate() {
-                    match node {
-                        // A `$` right after a character that can't be `\r` can't be inside a
-                        // `\r\n`, and has a translation the regex crate can run.
-                        Node::Assertion(assertion)
-                            if i > 0 && nodes[i - 1].never_ends_with_cr() =>
-                        {
-                            assertion.translate(out, simple, true)
-                        }
-                        node => node.translate(out, simple),
-                    }
+                for node in nodes {
+                    node.translate(out, opts);
                 }
             }
             Node::Alt(nodes) => {
@@ -196,13 +175,13 @@ impl Node {
                     if i > 0 {
                         out.push('|');
                     }
-                    node.translate(out, simple);
+                    node.translate(out, opts);
                 }
                 out.push(')');
             }
             Node::Group(node) => {
                 out.push('(');
-                node.translate(out, simple);
+                node.translate(out, opts);
                 out.push(')');
             }
             Node::Look(look, node) => {
@@ -212,12 +191,12 @@ impl Node {
                     Look::Behind => "(?<=",
                     Look::BehindNeg => "(?<!",
                 });
-                node.translate(out, simple);
+                node.translate(out, opts);
                 out.push(')');
             }
             Node::Atomic(node) => {
                 out.push_str("(?>");
-                node.translate(out, simple);
+                node.translate(out, opts);
                 out.push(')');
             }
             Node::Repeat {
@@ -225,9 +204,10 @@ impl Node {
                 lo,
                 hi,
                 greedy,
+                ..
             } => {
                 out.push_str("(?:");
-                node.translate(out, simple);
+                node.translate(out, opts);
                 // An empty lookahead changes nothing, but makes fancy-regex run the repeat on
                 // its VM instead of the regex crate. That is needed for large repeats, and
                 // for a loop whose body can match empty and captures: Java ends such a loop
@@ -248,6 +228,9 @@ impl Node {
                     out.push('?');
                 }
             }
+            Node::LineBreak => {
+                out.push_str(r"(?:\r\n|[\n\x0B\x0C\r\x{85}\x{2028}\x{2029}])")
+            }
             Node::Backref {
                 group,
                 case_insensitive,
@@ -258,7 +241,7 @@ impl Node {
                     write!(out, "\\k<{group}>").unwrap();
                 }
             }
-            Node::Assertion(assertion) => assertion.translate(out, simple, false),
+            Node::Assertion(assertion) => assertion.translate(out, opts),
         }
     }
 }
@@ -272,17 +255,29 @@ fn push_char(out: &mut String, c: char) {
     }
 }
 
+/// How to translate a pattern.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Translation {
+    /// The pattern only has to work on text where Java's `\b` is fancy-regex's, see
+    /// [`word_boundary_is_simple`].
+    pub(crate) simple: bool,
+    /// The pattern is for a search after an empty match. That search starts one character
+    /// after the match, so `\G`, which Java keeps at the end of the previous match, can't
+    /// match.
+    pub(crate) after_empty: bool,
+}
+
 const LINE_TERMINATOR: &str = r"[\n\r\x{85}\x{2028}\x{2029}]";
 /// Not between the `\r` and `\n` of a `\r\n`, which Java treats as one line terminator.
 const NOT_IN_CRLF: &str = r"(?!(?<=\r)\n)";
 
 impl Assertion {
-    /// `after_non_cr` is whether the character before is known not to be `\r`.
-    fn translate(&self, out: &mut String, simple: bool, after_non_cr: bool) {
+    fn translate(&self, out: &mut String, opts: Translation) {
         let t = LINE_TERMINATOR;
         match *self {
             Assertion::StartText => out.push_str(r"\A"),
             Assertion::EndText => out.push_str(r"\z"),
+            Assertion::PreviousMatchEnd if opts.after_empty => out.push_str(NEVER),
             Assertion::PreviousMatchEnd => out.push_str(r"\G"),
             // never at the end of the text, even when it is empty
             Assertion::StartLine { unix_lines: true } => {
@@ -291,24 +286,20 @@ impl Assertion {
             Assertion::StartLine { unix_lines: false } => {
                 write!(out, r"(?!\z)(?:\A|(?<={t}){NOT_IN_CRLF})").unwrap()
             }
+            // The regex crate's `$` in CRLF mode, `(?Rm:$)`, is at the end of the text or
+            // before `\r` or `\n`, but not between `\r` and `\n`. A single lookahead at the
+            // end of a pattern is run by the regex crate.
             Assertion::EndLine { unix_lines: true } => out.push_str(r"(?=\n|\z)"),
-            Assertion::EndLine { unix_lines: false } if after_non_cr => {
-                write!(out, r"(?={t}|\z)").unwrap()
-            }
             Assertion::EndLine { unix_lines: false } => {
-                write!(out, r"(?:\z|(?={t}){NOT_IN_CRLF})").unwrap()
+                out.push_str(r"(?=(?Rm:$)|[\x{85}\x{2028}\x{2029}])")
             }
             Assertion::EndTextOrFinalTerminator { unix_lines: true } => {
                 out.push_str(r"(?=\n?\z)")
             }
-            // A single lookahead at the end of a pattern is run by the regex crate.
-            Assertion::EndTextOrFinalTerminator { unix_lines: false } if after_non_cr => {
-                write!(out, r"(?=(?:\r\n|{t})?\z)").unwrap()
-            }
             Assertion::EndTextOrFinalTerminator { unix_lines: false } => {
-                write!(out, r"(?:\z|(?=\r\n\z)|(?={t}\z){NOT_IN_CRLF})").unwrap()
+                out.push_str(r"(?=(?:\r\n|[\r\x{85}\x{2028}\x{2029}]|(?Rm:$)\n)?\z)")
             }
-            Assertion::WordBoundary { negated, .. } if simple => {
+            Assertion::WordBoundary { negated, .. } if opts.simple => {
                 out.push_str(if negated { r"\B" } else { r"\b" })
             }
             Assertion::WordBoundary { unicode, negated } => {
