@@ -37,6 +37,7 @@ mod statement;
 #[cfg(test)]
 mod tests;
 mod types;
+mod using;
 mod utils;
 
 use std::collections::HashMap;
@@ -221,8 +222,9 @@ impl<S: ContextProvider> PlanningContext for ExtensionPlanningContext<'_, '_, S>
 /// queries of a subquery.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PlannerContext {
-    /// Common table expressions in scope, by normalized name.
-    ctes: HashMap<String, Arc<LogicalPlan>>,
+    /// Common table expressions in scope, by normalized name. `None` is the
+    /// one being defined in a `WITH RECURSIVE`.
+    ctes: HashMap<String, Option<Arc<LogicalPlan>>>,
     /// Schemas of the enclosing queries, innermost last, for correlated
     /// subqueries.
     outer_schemas: Vec<DFSchemaRef>,
@@ -233,6 +235,9 @@ pub(crate) struct PlannerContext {
     /// Select-list aliases that `GROUP BY`, `HAVING`, `QUALIFY` and
     /// `ORDER BY` may refer to, by lowercase name.
     aliases: HashMap<String, Expr>,
+    /// The select list, while planning the clauses that resolve names against
+    /// the output of the `SELECT` before its input.
+    select_output: Vec<Expr>,
 }
 
 impl PlannerContext {
@@ -242,6 +247,7 @@ impl PlannerContext {
         let mut ctx = self.clone();
         ctx.outer_schemas.push(outer);
         ctx.aliases.clear();
+        ctx.select_output.clear();
         ctx.windows.clear();
         ctx
     }
@@ -251,6 +257,7 @@ impl PlannerContext {
     fn for_derived(&self) -> Self {
         let mut ctx = self.clone();
         ctx.aliases.clear();
+        ctx.select_output.clear();
         ctx.windows.clear();
         ctx
     }

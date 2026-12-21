@@ -144,7 +144,7 @@ fn filter_and_projection() {
 fn division_is_fractional() {
     assert_eq!(
         plan("SELECT a / 2, a DIV 2 FROM t"),
-        "Projection: CAST(t.a AS Float64) / CAST(Int32(2) AS Float64) AS (a / 2), \
+        "Projection: spark_divide(t.a, Int32(2)) AS (a / 2), \
          CAST(t.a AS Int64) / CAST(Int32(2) AS Int64) AS (a DIV 2)\
          \n  TableScan: t"
     );
@@ -193,8 +193,8 @@ fn order_by_defaults_to_nulls_first_ascending() {
     assert_eq!(
         plan("SELECT a FROM t ORDER BY a, b DESC"),
         "Projection: t.a\
-         \n  Sort: t.a ASC NULLS FIRST, t.b DESC NULLS LAST\
-         \n    Projection: t.a, t.b\
+         \n  Sort: t.a ASC NULLS FIRST, __sort_0 DESC NULLS LAST\
+         \n    Projection: t.a, t.b AS __sort_0\
          \n      TableScan: t"
     );
 }
@@ -215,10 +215,6 @@ fn correlated_exists() {
 
 #[test]
 fn unsupported_syntax_is_named() {
-    assert!(
-        plan_error("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r")
-            .contains("WITH RECURSIVE")
-    );
     assert!(
         plan_error("SELECT * FROM t PIVOT (count(*) FOR b IN ('x'))").contains("PIVOT")
     );

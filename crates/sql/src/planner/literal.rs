@@ -17,11 +17,13 @@
 //! `Interval(MonthDayNano)`.
 
 use arrow::datatypes::IntervalMonthDayNano;
-use datafusion_common::{Result, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, internal_err, plan_datafusion_err, plan_err,
+};
 
 use crate::ast::{self, IntervalUnit, Literal, NumberSuffix, UnaryOp};
 
-const MAX_DECIMAL_PRECISION: usize = 38;
+const MAX_DECIMAL_PRECISION: i64 = 38;
 const MICROS_PER_SECOND: i128 = 1_000_000;
 const MICROS_PER_DAY: i128 = 86_400 * MICROS_PER_SECOND;
 
@@ -100,19 +102,20 @@ fn decimal(text: &str) -> Result<ScalarValue> {
         None => (unsigned, 0),
     };
     let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits = format!("{int_part}{frac_part}");
-    let mut scale = frac_part.len() as i32 - exponent;
-    if scale < 0 {
-        digits.push_str(&"0".repeat((-scale) as usize));
-        scale = 0;
-    }
+    // Check the precision before padding: the exponent can ask for billions of
+    // zeros, and as an `i32` it can overflow the scale.
+    let scale = frac_part.len() as i64 - i64::from(exponent);
+    let zeros = (-scale).max(0);
+    let scale = scale.max(0);
+    let digits = format!("{int_part}{frac_part}");
     let significant = digits.trim_start_matches('0');
-    let precision = significant.len().max(1).max(scale as usize);
+    let precision = (significant.len().max(1) as i64 + zeros).max(scale);
     if precision > MAX_DECIMAL_PRECISION {
         return plan_err!(
             "Numeric literal {text} has {precision} digits, more than the maximum DECIMAL precision of {MAX_DECIMAL_PRECISION}"
         );
     }
+    let significant = format!("{significant}{}", "0".repeat(zeros as usize));
     let unscaled: i128 = if significant.is_empty() {
         0
     } else {
@@ -131,6 +134,9 @@ fn decimal(text: &str) -> Result<ScalarValue> {
 /// The bytes of a hex string literal. An odd number of digits is padded on
 /// the left with a zero, as Spark does.
 pub(crate) fn hex_string(hex: &str) -> Result<ScalarValue> {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return plan_err!("Invalid hex string literal X'{hex}'");
+    }
     let padded = if hex.len() % 2 == 1 {
         format!("0{hex}")
     } else {
@@ -154,6 +160,18 @@ struct IntervalParts {
     has_day_time: bool,
 }
 
+fn interval_overflow() -> DataFusionError {
+    plan_datafusion_err!("Interval value is out of range")
+}
+
+/// `total + value * factor`, failing on overflow.
+fn add_scaled(total: i128, value: i128, factor: i128) -> Result<i128> {
+    value
+        .checked_mul(factor)
+        .and_then(|v| total.checked_add(v))
+        .ok_or_else(interval_overflow)
+}
+
 impl IntervalParts {
     fn add(&mut self, unit: IntervalUnit, value: &str) -> Result<()> {
         use IntervalUnit::*;
@@ -165,19 +183,21 @@ impl IntervalParts {
                         unit.as_str()
                     )
                 })?;
-                self.months += if unit == Year { n * 12 } else { n };
+                let months = if unit == Year { 12 } else { 1 };
+                self.months = add_scaled(self.months, n, months)?;
                 self.has_year_month = true;
             }
             Week => {
-                self.days += 7 * scaled(value, 1)?;
+                self.days = add_scaled(self.days, scaled(value, 1)?, 7)?;
                 self.has_day_time = true;
             }
             Day => {
                 // A fractional day becomes microseconds.
                 if value.contains('.') {
-                    self.micros += scaled(value, MICROS_PER_DAY)?;
+                    let micros = scaled(value, MICROS_PER_DAY)?;
+                    self.micros = add_scaled(self.micros, micros, 1)?;
                 } else {
-                    self.days += scaled(value, 1)?;
+                    self.days = add_scaled(self.days, scaled(value, 1)?, 1)?;
                 }
                 self.has_day_time = true;
             }
@@ -189,7 +209,7 @@ impl IntervalParts {
                     Millisecond => 1_000,
                     _ => 1,
                 };
-                self.micros += scaled(value, factor)?;
+                self.micros = add_scaled(self.micros, scaled(value, factor)?, 1)?;
                 self.has_day_time = true;
             }
         }
@@ -197,19 +217,19 @@ impl IntervalParts {
     }
 
     fn into_scalar(self) -> Result<ScalarValue> {
-        let overflow = || plan_datafusion_err!("Interval value is out of range");
         if self.has_year_month && !self.has_day_time {
-            let months = i32::try_from(self.months).map_err(|_| overflow())?;
+            let months = i32::try_from(self.months).map_err(|_| interval_overflow())?;
             return Ok(ScalarValue::IntervalYearMonth(Some(months)));
         }
         if !self.has_year_month {
-            let micros = i64::try_from(self.days * MICROS_PER_DAY + self.micros)
-                .map_err(|_| overflow())?;
+            let micros = add_scaled(self.micros, self.days, MICROS_PER_DAY)?;
+            let micros = i64::try_from(micros).map_err(|_| interval_overflow())?;
             return Ok(ScalarValue::DurationMicrosecond(Some(micros)));
         }
-        let months = i32::try_from(self.months).map_err(|_| overflow())?;
-        let days = i32::try_from(self.days).map_err(|_| overflow())?;
-        let nanos = i64::try_from(self.micros * 1_000).map_err(|_| overflow())?;
+        let months = i32::try_from(self.months).map_err(|_| interval_overflow())?;
+        let days = i32::try_from(self.days).map_err(|_| interval_overflow())?;
+        let nanos = add_scaled(0, self.micros, 1_000)?;
+        let nanos = i64::try_from(nanos).map_err(|_| interval_overflow())?;
         Ok(ScalarValue::IntervalMonthDayNano(Some(
             IntervalMonthDayNano::new(months, days, nanos),
         )))
@@ -240,9 +260,46 @@ fn scaled(value: &str, factor: i128) -> Result<i128> {
         if unit == 0 {
             break;
         }
-        result += digit * unit;
+        result = add_scaled(result, digit, unit)?;
     }
     Ok(if negative { -result } else { result })
+}
+
+/// The interval `-value`, failing on overflow.
+pub(crate) fn negate_interval(value: ScalarValue) -> Result<ScalarValue> {
+    Ok(match value {
+        ScalarValue::IntervalYearMonth(Some(v)) => ScalarValue::IntervalYearMonth(Some(
+            v.checked_neg().ok_or_else(interval_overflow)?,
+        )),
+        ScalarValue::DurationMicrosecond(Some(v)) => ScalarValue::DurationMicrosecond(
+            Some(v.checked_neg().ok_or_else(interval_overflow)?),
+        ),
+        ScalarValue::IntervalMonthDayNano(Some(v)) => {
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+                v.months.checked_neg().ok_or_else(interval_overflow)?,
+                v.days.checked_neg().ok_or_else(interval_overflow)?,
+                v.nanoseconds.checked_neg().ok_or_else(interval_overflow)?,
+            )))
+        }
+        other => return internal_err!("Cannot negate {other}"),
+    })
+}
+
+/// An interval as `Interval(MonthDayNano)`, which DataFusion's window frames
+/// accept for `RANGE` offsets.
+pub(crate) fn as_month_day_nano(value: ScalarValue) -> Result<ScalarValue> {
+    let value = match value {
+        ScalarValue::IntervalYearMonth(Some(months)) => {
+            IntervalMonthDayNano::new(months, 0, 0)
+        }
+        ScalarValue::DurationMicrosecond(Some(micros)) => {
+            let nanos = micros.checked_mul(1_000).ok_or_else(interval_overflow)?;
+            IntervalMonthDayNano::new(0, 0, nanos)
+        }
+        ScalarValue::IntervalMonthDayNano(Some(v)) => v,
+        other => return Ok(other),
+    };
+    Ok(ScalarValue::IntervalMonthDayNano(Some(value)))
 }
 
 /// The text of an interval value: a number or string literal, optionally

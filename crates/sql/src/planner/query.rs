@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, TableReference, not_impl_err, plan_err,
 };
@@ -20,16 +21,17 @@ use datafusion_expr::expr::GroupingSet;
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilderOptions;
 use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::{
-    expand_wildcard, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
+    expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
 };
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, Partitioning, SortExpr, lit,
+    Expr, LogicalPlan, LogicalPlanBuilder, Partitioning, Sort, SortExpr, lit,
 };
 
-use super::expr::sort_expr;
+use super::expr::{as_cast, sort_expr};
+use super::using::{end_key_scope, project_visible, visible_fields};
 use super::utils::{
-    check_columns_satisfy_exprs, column_expr, output_column, rebase_expr,
-    resolve_columns, unalias,
+    check_columns_satisfy_exprs, column_expr, rebase_expr, resolve_columns,
+    resolve_select_output, select_item_ref, unalias,
 };
 use super::{PlannerContext, SparkSqlPlanner, normalize_name};
 use crate::ast::{
@@ -74,11 +76,12 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
     ) -> Result<LogicalPlan> {
         let mut ctx = outer.clone();
         if let Some(with) = &query.with {
-            if with.recursive {
-                return not_impl_err!("WITH RECURSIVE is not supported");
-            }
             for cte in &with.ctes {
-                let plan = self.plan_query(&cte.query, &mut ctx.for_derived())?;
+                let mut cte_ctx = ctx.for_derived();
+                if with.recursive {
+                    cte_ctx.ctes.insert(normalize_name(&cte.name), None);
+                }
+                let plan = self.plan_query(&cte.query, &mut cte_ctx)?;
                 let plan = if cte.columns.is_empty() {
                     plan
                 } else {
@@ -88,7 +91,8 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     };
                     self.apply_table_alias(plan, Some(&alias))?
                 };
-                ctx.ctes.insert(normalize_name(&cte.name), Arc::new(plan));
+                ctx.ctes
+                    .insert(normalize_name(&cte.name), Some(Arc::new(plan)));
             }
         }
         let organization = Organization::of(query);
@@ -109,17 +113,18 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     &mut ctx,
                 )?;
                 let plan = self.distribute(plan, &organization, &mut ctx)?;
-                sort(plan, sorts)?
+                sort(plan, sorts)
             }
         };
         let plan =
             self.plan_limit(plan, query.limit.as_ref(), query.offset.as_ref(), &mut ctx)?;
-        query
+        let plan = query
             .pipe_operators
             .iter()
             .try_fold(plan, |plan, operator| {
                 self.plan_pipe_operator(plan, operator, &mut ctx)
-            })
+            })?;
+        end_key_scope(project_visible(plan)?)
     }
 
     pub(crate) fn plan_set_expr(
@@ -167,6 +172,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         }
         let mut ctx = outer.clone();
         ctx.aliases.clear();
+        ctx.select_output.clear();
         ctx.windows.clear();
         for window in select.windows.iter().chain(organization.windows) {
             ctx.windows
@@ -241,14 +247,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             .as_ref()
             .map(|q| self.plan_expr(q, &base_schema, &mut ctx))
             .transpose()?;
-        let mut order_by = self.plan_select_order_by(
-            organization.order_by,
-            &select_exprs,
-            &base_schema,
-            &mut ctx,
-        )?;
+        // These see the output of the `SELECT` first, then its input.
+        ctx.select_output = select_exprs.clone();
+        let mut order_by =
+            self.plan_select_order_by(organization.order_by, &base_schema, &mut ctx)?;
         let distribute_by =
             self.plan_distribute_by(organization, &base_schema, &mut ctx)?;
+        ctx.select_output.clear();
         // `CLUSTER BY x` is `DISTRIBUTE BY x SORT BY x`.
         if organization.cluster_by
             && let Some(exprs) = &distribute_by
@@ -323,29 +328,90 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         };
 
         // Projection, DISTINCT, DISTRIBUTE BY, ORDER BY
-        let mut builder = LogicalPlanBuilder::from(plan).project(select_exprs.clone())?;
+        let mut distribute_by = distribute_by
+            .map(|exprs| {
+                exprs
+                    .into_iter()
+                    .map(|e| resolve_select_output(e, &select_exprs))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let mut order_by = order_by
+            .into_iter()
+            .map(|s| {
+                let expr = resolve_select_output(s.expr.clone(), &select_exprs)?;
+                Ok(s.with_expr(expr))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut projected = LogicalPlanBuilder::from(plan.clone())
+            .project(select_exprs.clone())?
+            .build()?;
+        let output: Vec<Expr> = projected
+            .schema()
+            .iter()
+            .map(|(q, f)| column_expr(q, f))
+            .collect();
+        // Columns of the input that are not selected are added for the sort,
+        // under names that cannot clash with the output.
+        let mut missing: Vec<Column> = distribute_by
+            .iter()
+            .flatten()
+            .chain(order_by.iter().map(|s| &s.expr))
+            .flat_map(Expr::column_refs)
+            .filter(|c| !projected.schema().has_column(c))
+            .cloned()
+            .collect();
+        missing.sort();
+        missing.dedup();
+        if !missing.is_empty() {
+            if select.distinct {
+                return plan_err!(
+                    "For SELECT DISTINCT, ORDER BY expressions must appear in the select list: {}",
+                    missing[0]
+                );
+            }
+            let name = |i: usize| format!("__sort_{i}");
+            let added = missing
+                .iter()
+                .enumerate()
+                .map(|(i, c)| Expr::Column(c.clone()).alias(name(i)));
+            projected = LogicalPlanBuilder::from(plan)
+                .project(select_exprs.into_iter().chain(added))?
+                .build()?;
+            let use_added = |expr: Expr| {
+                expr.transform(|e| {
+                    let index = match &e {
+                        Expr::Column(c) => missing.iter().position(|m| m == c),
+                        _ => None,
+                    };
+                    Ok(match index {
+                        Some(i) => {
+                            Transformed::yes(Expr::Column(Column::from_name(name(i))))
+                        }
+                        None => Transformed::no(e),
+                    })
+                })
+                .data()
+            };
+            for expr in distribute_by.iter_mut().flatten() {
+                *expr = use_added(std::mem::take(expr))?;
+            }
+            for sort in &mut order_by {
+                sort.expr = use_added(std::mem::take(&mut sort.expr))?;
+            }
+        }
+        let mut builder = LogicalPlanBuilder::from(projected);
         if select.distinct {
             builder = builder.distinct()?;
         }
-        let plan = builder.build()?;
-        let plan = match distribute_by {
-            Some(exprs) => LogicalPlanBuilder::from(plan)
-                .repartition(Partitioning::DistributeBy(exprs))?
-                .build()?,
-            None => plan,
-        };
-        let order_by = order_by
-            .into_iter()
-            .map(|s| {
-                let expr = select_exprs
-                    .iter()
-                    .find(|e| unalias(e) == &s.expr || *e == &s.expr)
-                    .map(output_column)
-                    .unwrap_or(s.expr.clone());
-                s.with_expr(expr)
-            })
-            .collect();
-        sort(plan, order_by)
+        if let Some(exprs) = distribute_by {
+            builder = builder.repartition(Partitioning::DistributeBy(exprs))?;
+        }
+        let mut plan = sort(builder.build()?, order_by);
+        if !missing.is_empty() {
+            plan = LogicalPlanBuilder::from(plan).project(output)?.build()?;
+        }
+        end_key_scope(plan)
     }
 
     /// Plans the select list against `plan`, expanding wildcards.
@@ -373,14 +439,11 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     );
                 }
                 SelectItem::Wildcard(wildcard) => {
-                    let mut columns: Vec<Expr> = match &wildcard.qualifier {
-                        None => expand_wildcard(schema, plan, None)?,
-                        Some(qualifier) => self
-                            .wildcard_fields(Some(qualifier), schema)?
-                            .into_iter()
-                            .map(|(q, f)| column_expr(q, f))
-                            .collect(),
-                    };
+                    let mut columns: Vec<Expr> = self
+                        .wildcard_fields(wildcard.qualifier.as_ref(), schema)?
+                        .into_iter()
+                        .map(|(q, f)| column_expr(q, f))
+                        .collect();
                     for name in &wildcard.except {
                         let reference = match name.0.as_slice() {
                             [single] => ast::Expr::Identifier(single.clone()),
@@ -454,6 +517,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         // Each grouping set is one choice from every item.
         let mut sets: Vec<Vec<Expr>> = vec![vec![]];
         for item_sets in sets_per_item {
+            check_grouping_sets(sets.len().saturating_mul(item_sets.len()))?;
             sets = sets
                 .iter()
                 .flat_map(|prefix| {
@@ -506,10 +570,8 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     .iter()
                     .map(|s| plan_set(s, ctx))
                     .collect::<Result<Vec<_>>>()?;
-                if sets.len() > 12 {
-                    return plan_err!("CUBE supports at most 12 grouping elements");
-                }
                 let n = sets.len();
+                check_grouping_sets(1usize.checked_shl(n as u32).unwrap_or(usize::MAX))?;
                 (0..1usize << n)
                     .rev()
                     .map(|mask| {
@@ -529,6 +591,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                             self.grouping_sets_of(item, select_exprs, schema, ctx)?,
                         ),
                     }
+                    check_grouping_sets(result.len())?;
                 }
                 result
             }
@@ -560,12 +623,11 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         Ok(planned)
     }
 
-    /// `ORDER BY` items for a `SELECT`: ordinals and select aliases refer to
+    /// `ORDER BY` items for a `SELECT`: ordinals and unqualified names refer to
     /// the select list, which takes precedence over input columns.
     fn plan_select_order_by(
         &self,
         items: &[OrderByExpr],
-        select_exprs: &[Expr],
         schema: &DFSchema,
         ctx: &mut PlannerContext,
     ) -> Result<Vec<SortExpr>> {
@@ -573,13 +635,9 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             .iter()
             .map(|item| {
                 if let Some(position) = ordinal(&item.expr) {
-                    let selected = select_item_at(select_exprs, position, "ORDER BY")?;
-                    return Ok(sort_expr(selected.clone(), item));
-                }
-                if let ast::Expr::Identifier(ident) = &item.expr
-                    && let Some(aliased) = ctx.aliases.get(&ident.value.to_lowercase())
-                {
-                    return Ok(sort_expr(aliased.clone(), item));
+                    select_item_at(&ctx.select_output, position, "ORDER BY")?;
+                    let selected = select_item_ref(&ctx.select_output, position - 1);
+                    return Ok(sort_expr(selected, item));
                 }
                 let expr = self.plan_expr(&item.expr, schema, ctx)?;
                 Ok(sort_expr(expr, item))
@@ -773,36 +831,38 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         match operator {
             PipeOperator::Select(items) => {
                 let exprs = self.plan_select_items(items, &plan, ctx)?;
-                LogicalPlanBuilder::from(plan).project(exprs)?.build()
+                end_key_scope(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
             }
             PipeOperator::Extend(items) => {
-                let mut exprs: Vec<Expr> =
-                    schema.iter().map(|(q, f)| column_expr(q, f)).collect();
+                let mut exprs: Vec<Expr> = visible_fields(&schema)
+                    .into_iter()
+                    .map(|(q, f)| column_expr(q, f))
+                    .collect();
                 exprs.extend(self.plan_select_items(items, &plan, ctx)?);
                 LogicalPlanBuilder::from(plan).project(exprs)?.build()
             }
             PipeOperator::Set(assignments) => {
+                let fields = visible_fields(&schema);
                 let mut exprs: Vec<Expr> =
-                    schema.iter().map(|(q, f)| column_expr(q, f)).collect();
+                    fields.iter().map(|(q, f)| column_expr(*q, f)).collect();
                 for (column, value) in assignments {
-                    let position = schema
-                        .fields()
+                    let position = fields
                         .iter()
-                        .position(|f| f.name().eq_ignore_ascii_case(&column.value))
+                        .position(|(_, f)| f.name().eq_ignore_ascii_case(&column.value))
                         .ok_or_else(|| {
                             datafusion_common::plan_datafusion_err!(
                                 "|> SET column {} is not in the input",
                                 column.value
                             )
                         })?;
-                    let name = schema.field(position).name().clone();
+                    let name = fields[position].1.name().clone();
                     exprs[position] = self.plan_expr(value, &schema, ctx)?.alias(name);
                 }
                 LogicalPlanBuilder::from(plan).project(exprs)?.build()
             }
             PipeOperator::Drop(columns) => {
-                let exprs: Vec<Expr> = schema
-                    .iter()
+                let exprs: Vec<Expr> = visible_fields(&schema)
+                    .into_iter()
                     .filter(|(_, f)| {
                         !columns
                             .iter()
@@ -812,7 +872,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     .collect();
                 LogicalPlanBuilder::from(plan).project(exprs)?.build()
             }
-            PipeOperator::As(alias) => LogicalPlanBuilder::from(plan)
+            PipeOperator::As(alias) => LogicalPlanBuilder::from(project_visible(plan)?)
                 .alias(TableReference::bare(normalize_name(alias)))?
                 .build(),
             PipeOperator::Where(predicate) => {
@@ -824,7 +884,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             }
             PipeOperator::OrderBy(items) => {
                 let sorts = self.plan_sort_exprs(items, &schema, ctx)?;
-                sort(plan, sorts)
+                Ok(sort(plan, sorts))
             }
             PipeOperator::Aggregate {
                 aggregates,
@@ -843,10 +903,22 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 query,
             } => {
                 let right = self.plan_query(query, ctx)?;
-                set_operation(plan, *op, *quantifier, right)
+                set_operation(project_visible(plan)?, *op, *quantifier, right)
             }
         }
     }
+}
+
+/// Fails if a `GROUP BY` expands to more grouping sets than DataFusion
+/// allows, before they are built.
+fn check_grouping_sets(count: usize) -> Result<()> {
+    const MAX_GROUPING_SETS: usize = 4096;
+    if count > MAX_GROUPING_SETS {
+        return plan_err!(
+            "GROUP BY expands to more than {MAX_GROUPING_SETS} grouping sets"
+        );
+    }
+    Ok(())
 }
 
 fn set_operation(
@@ -856,36 +928,182 @@ fn set_operation(
     right: LogicalPlan,
 ) -> Result<LogicalPlan> {
     let all = quantifier == SetQuantifier::All;
+    if all && op != SetOperator::Union {
+        // DataFusion plans these as semi and anti joins, so one matching row
+        // on the right keeps or removes every copy on the left.
+        let name = match op {
+            SetOperator::Intersect => "INTERSECT",
+            _ => "EXCEPT",
+        };
+        return not_impl_err!("{name} ALL is not supported");
+    }
     let (left, right) = super::coercion::widen_set_operation_inputs(left, right)?;
     match op {
         SetOperator::Union if all => LogicalPlanBuilder::from(left).union(right)?.build(),
         SetOperator::Union => LogicalPlanBuilder::from(left)
             .union_distinct(right)?
             .build(),
-        SetOperator::Intersect => LogicalPlanBuilder::intersect(left, right, all),
-        SetOperator::Except => LogicalPlanBuilder::except(left, right, all),
+        SetOperator::Intersect => LogicalPlanBuilder::intersect(left, right, false),
+        SetOperator::Except => LogicalPlanBuilder::except(left, right, false),
     }
 }
 
-fn sort(plan: LogicalPlan, sorts: Vec<SortExpr>) -> Result<LogicalPlan> {
+/// Sorts `plan` by expressions over its output.
+///
+/// `LogicalPlanBuilder::sort` would resolve the columns again, and take an
+/// output column for the input column of the same name.
+fn sort(plan: LogicalPlan, sorts: Vec<SortExpr>) -> LogicalPlan {
     if sorts.is_empty() {
-        return Ok(plan);
+        return plan;
     }
-    LogicalPlanBuilder::from(plan).sort(sorts)?.build()
+    LogicalPlan::Sort(Sort {
+        expr: sorts,
+        input: Arc::new(plan),
+        fetch: None,
+    })
 }
 
-/// The name Spark gives an unaliased select-list expression, approximately:
-/// operators in parentheses, strings without quotes, the last part of a
-/// dotted name, and otherwise the expression as written.
+/// The name of `NOT (name)`, if `negated`.
+fn negate(negated: bool, name: String) -> String {
+    if negated {
+        format!("(NOT {name})")
+    } else {
+        name
+    }
+}
+
+/// The name Spark gives an unaliased select-list expression, approximately.
 fn column_name(expr: &ast::Expr) -> String {
+    use ast::{BinaryOp, CastKind, Expr, IsTest, UnaryOp};
     match expr {
-        ast::Expr::Binary { .. } => format!("({expr})"),
-        ast::Expr::Literal(Literal::String(s)) => s.clone(),
-        ast::Expr::CompoundIdentifier(parts) => {
+        Expr::Literal(literal) => match literal {
+            Literal::String(s) => s.clone(),
+            Literal::Number(digits, _) => digits.clone(),
+            Literal::Boolean(b) => b.to_string(),
+            _ => expr.to_string(),
+        },
+        Expr::Identifier(name) => name.value.clone(),
+        Expr::CompoundIdentifier(parts) => {
             parts.last().map_or_else(String::new, |p| p.value.clone())
         }
-        ast::Expr::Field { field, .. } => field.value.clone(),
-        ast::Expr::Nested(inner) => column_name(inner),
+        Expr::Field { expr, field } => format!("{}.{}", column_name(expr), field.value),
+        Expr::Subscript { expr, index } => {
+            format!("{}[{}]", column_name(expr), column_name(index))
+        }
+        Expr::Nested(inner) => column_name(inner),
+        Expr::Subquery(_) => "scalarsubquery()".to_string(),
+        Expr::Exists(_) => "exists()".to_string(),
+        Expr::Binary { left, op, right } => {
+            let (left, right) = (column_name(left), column_name(right));
+            match op {
+                BinaryOp::StringConcat => format!("concat({left}, {right})"),
+                BinaryOp::NotEq => format!("(NOT ({left} = {right}))"),
+                op => format!("({left} {} {right})", op.as_str()),
+            }
+        }
+        Expr::Unary { op, expr } => {
+            let name = column_name(expr);
+            match op {
+                UnaryOp::Minus
+                    if matches!(**expr, Expr::Literal(Literal::Number(..))) =>
+                {
+                    format!("-{name}")
+                }
+                UnaryOp::Minus => format!("(- {name})"),
+                UnaryOp::Plus => format!("(+ {name})"),
+                UnaryOp::Not => format!("(NOT {name})"),
+                UnaryOp::BitwiseNot => format!("~{name}"),
+            }
+        }
+        Expr::Is {
+            expr,
+            negated,
+            test: IsTest::Null,
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            format!("({} IS {not}NULL)", column_name(expr))
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let list: Vec<_> = list.iter().map(column_name).collect();
+            negate(
+                *negated,
+                format!("({} IN ({}))", column_name(expr), list.join(", ")),
+            )
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => negate(
+            *negated,
+            format!(
+                "between({}, {}, {})",
+                column_name(expr),
+                column_name(low),
+                column_name(high)
+            ),
+        ),
+        Expr::Like {
+            expr,
+            negated,
+            case_insensitive: false,
+            pattern: ast::LikePattern::One(pattern),
+            escape: None,
+        } => negate(
+            *negated,
+            format!("{} LIKE {}", column_name(expr), column_name(pattern)),
+        ),
+        Expr::Case {
+            operand: None,
+            conditions,
+            else_result,
+        } => {
+            let mut name = "CASE".to_string();
+            for (when, then) in conditions {
+                name +=
+                    &format!(" WHEN {} THEN {}", column_name(when), column_name(then));
+            }
+            if let Some(result) = else_result {
+                name += &format!(" ELSE {}", column_name(result));
+            }
+            name + " END"
+        }
+        Expr::Cast {
+            kind,
+            expr,
+            data_type,
+        } => {
+            let function = match kind {
+                CastKind::TryCast => "TRY_CAST",
+                _ => "CAST",
+            };
+            format!("{function}({} AS {data_type})", column_name(expr))
+        }
+        Expr::Function(f) if f.over.is_none() && f.filter.is_none() => {
+            // `int(x)` is named after `x`.
+            if let Some((arg, _)) = as_cast(f) {
+                return column_name(arg);
+            }
+            let name = f.name.to_string().to_lowercase();
+            let args: Vec<String> = f
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    ast::FunctionArg::Unnamed(e) => column_name(e),
+                    ast::FunctionArg::Wildcard(None) if name == "count" => {
+                        "1".to_string()
+                    }
+                    other => other.to_string(),
+                })
+                .collect();
+            let distinct = if f.distinct { "DISTINCT " } else { "" };
+            format!("{name}({distinct}{})", args.join(", "))
+        }
         _ => expr.to_string(),
     }
 }

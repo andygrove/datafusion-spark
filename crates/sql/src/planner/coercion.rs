@@ -14,9 +14,10 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::{DFSchema, Result};
-use datafusion_expr::expr::Alias;
+use datafusion_expr::expr::{Alias, Placeholder};
+use datafusion_expr::type_coercion::binary::comparison_coercion;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, cast};
 
 /// The operand types, unwrapped from dictionaries, if they need Spark's
@@ -35,7 +36,7 @@ fn needs_widening<'a>(types: impl IntoIterator<Item = &'a DataType>) -> bool {
     decimal && float
 }
 
-fn value_type(t: &DataType) -> &DataType {
+pub(crate) fn value_type(t: &DataType) -> &DataType {
     match t {
         DataType::Dictionary(_, value) => value_type(value),
         DataType::RunEndEncoded(_, values) => value_type(values.data_type()),
@@ -43,8 +44,79 @@ fn value_type(t: &DataType) -> &DataType {
     }
 }
 
-/// Casts the `DECIMAL` expressions among `exprs` to `DOUBLE` if `exprs` mix
-/// `DECIMAL` with `FLOAT` or `DOUBLE`. Expressions whose type cannot be
+/// The types that values of `types` are cast to before DataFusion's coercion
+/// finds their common type: each `DECIMAL` that meets a `FLOAT` or `DOUBLE`
+/// becomes a `DOUBLE`, also inside arrays, maps and structs. `None` if nothing
+/// changes.
+fn widened_types(types: &[&DataType]) -> Option<Vec<DataType>> {
+    if needs_widening(types.iter().copied()) {
+        let widen = |t: &&DataType| match value_type(t).is_decimal() {
+            true => DataType::Float64,
+            false => (*t).clone(),
+        };
+        return Some(types.iter().map(widen).collect());
+    }
+    // The fields of nested types, by position.
+    let mut width = None;
+    let mut children: Vec<Option<Vec<&FieldRef>>> = vec![];
+    for t in types {
+        let fields: Vec<&FieldRef> = match t {
+            DataType::Null => {
+                children.push(None);
+                continue;
+            }
+            DataType::List(item) => vec![item],
+            DataType::Map(entries, _) => vec![entries],
+            DataType::Struct(fields) => fields.iter().collect(),
+            _ => return None,
+        };
+        let first = types.iter().find(|t| !t.is_null())?;
+        if std::mem::discriminant(*first) != std::mem::discriminant(*t)
+            || *width.get_or_insert(fields.len()) != fields.len()
+        {
+            return None;
+        }
+        children.push(Some(fields));
+    }
+    let mut widened: Vec<Vec<FieldRef>> = children
+        .iter()
+        .map(|fields| fields.iter().flatten().map(|f| Arc::clone(f)).collect())
+        .collect();
+    let mut changed = false;
+    for position in 0..width? {
+        let column: Vec<&DataType> = children
+            .iter()
+            .map(|fields| {
+                fields
+                    .as_ref()
+                    .map_or(&DataType::Null, |f| f[position].data_type())
+            })
+            .collect();
+        let Some(column) = widened_types(&column) else {
+            continue;
+        };
+        changed = true;
+        for (fields, t) in widened.iter_mut().zip(column) {
+            if let Some(field) = fields.get_mut(position) {
+                *field = Arc::new(field.as_ref().clone().with_data_type(t));
+            }
+        }
+    }
+    changed.then(|| {
+        types
+            .iter()
+            .zip(widened)
+            .map(|(t, mut fields)| match t {
+                DataType::List(_) => DataType::List(fields.remove(0)),
+                DataType::Map(_, sorted) => DataType::Map(fields.remove(0), *sorted),
+                DataType::Struct(_) => DataType::Struct(fields.into()),
+                t => (*t).clone(),
+            })
+            .collect()
+    })
+}
+
+/// Casts `exprs` to their [`widened_types`]. Expressions whose type cannot be
 /// computed yet are left for DataFusion's coercion.
 pub(crate) fn widen_decimal_float(exprs: Vec<Expr>, schema: &DFSchema) -> Vec<Expr> {
     let Ok(types) = exprs
@@ -54,25 +126,66 @@ pub(crate) fn widen_decimal_float(exprs: Vec<Expr>, schema: &DFSchema) -> Vec<Ex
     else {
         return exprs;
     };
-    if !needs_widening(&types) {
+    let Some(widened) = widened_types(&types.iter().collect::<Vec<_>>()) else {
         return exprs;
-    }
+    };
     exprs
         .into_iter()
-        .zip(&types)
-        .map(|(expr, t)| {
-            if value_type(t).is_decimal() {
-                cast(expr, DataType::Float64)
-            } else {
-                expr
-            }
-        })
+        .zip(types.iter().zip(widened))
+        .map(|(expr, (from, to))| cast_if_changed(expr, from, to))
         .collect()
+}
+
+fn cast_if_changed(expr: Expr, from: &DataType, to: DataType) -> Expr {
+    if *from == to { expr } else { cast(expr, to) }
+}
+
+/// Casts each column of `rows`, the fields of the rows in a row `IN`, to one
+/// type. All rows have the same width.
+pub(crate) fn unify_rows(rows: Vec<Vec<Expr>>, schema: &DFSchema) -> Vec<Vec<Expr>> {
+    let mut rows = widen_values(rows, schema);
+    let width = rows.first().map_or(0, Vec::len);
+    for column in 0..width {
+        // The type of a parameter is not known yet.
+        let types: Vec<Option<DataType>> = rows
+            .iter()
+            .map(|row| row[column].get_type(schema).ok())
+            .collect();
+        let mut known = types.iter().flatten().cloned();
+        let Some(first) = known.next() else {
+            continue;
+        };
+        let Some(common) = known.try_fold(first, |a, b| {
+            if a == b {
+                Some(a)
+            } else {
+                comparison_coercion(&a, &b)
+            }
+        }) else {
+            // DataFusion reports the mismatch.
+            continue;
+        };
+        for (row, t) in rows.iter_mut().zip(types) {
+            let expr = std::mem::take(&mut row[column]);
+            row[column] = match (expr, t) {
+                (Expr::Placeholder(p), None) => {
+                    let field = Field::new("", common.clone(), true);
+                    Expr::Placeholder(Placeholder::new_with_field(
+                        p.id,
+                        Some(Arc::new(field)),
+                    ))
+                }
+                (expr, Some(t)) => cast_if_changed(expr, &t, common.clone()),
+                (expr, None) => expr,
+            };
+        }
+    }
+    rows
 }
 
 /// Applies [`widen_decimal_float`] to `exprs[from..]`, leaving the leading
 /// arguments, such as the condition of `if`, as they are.
-pub(crate) fn widen_decimal_float_from(
+fn widen_decimal_float_from(
     mut exprs: Vec<Expr>,
     from: usize,
     schema: &DFSchema,
@@ -85,9 +198,46 @@ pub(crate) fn widen_decimal_float_from(
     exprs
 }
 
+/// Applies Spark's widening to the arguments of the functions that give some
+/// of their arguments one common type.
+pub(crate) fn widen_function_arguments(
+    function: &str,
+    args: Vec<Expr>,
+    schema: &DFSchema,
+) -> Vec<Expr> {
+    if matches!(function, "map" | "make_map") {
+        return widen_map_arguments(args, schema);
+    }
+    match common_type_arguments(function) {
+        Some(from) => widen_decimal_float_from(args, from, schema),
+        None => args,
+    }
+}
+
+/// Widens the keys and the values of `map(k1, v1, k2, v2, ...)` separately.
+fn widen_map_arguments(args: Vec<Expr>, schema: &DFSchema) -> Vec<Expr> {
+    if args.len() < 4 || !args.len().is_multiple_of(2) {
+        // DataFusion reports an odd number of arguments.
+        return args;
+    }
+    let (mut keys, mut values) = (vec![], vec![]);
+    for (i, arg) in args.into_iter().enumerate() {
+        if i % 2 == 0 {
+            keys.push(arg);
+        } else {
+            values.push(arg);
+        }
+    }
+    widen_decimal_float(keys, schema)
+        .into_iter()
+        .zip(widen_decimal_float(values, schema))
+        .flat_map(|(key, value)| [key, value])
+        .collect()
+}
+
 /// The argument position from which a function's arguments share Spark's
 /// common type, for the functions that widen their arguments to one type.
-pub(crate) fn common_type_arguments(function: &str) -> Option<usize> {
+fn common_type_arguments(function: &str) -> Option<usize> {
     match function {
         "coalesce" | "nvl" | "ifnull" | "nullif" | "greatest" | "least" | "array" => {
             Some(0)
@@ -114,8 +264,8 @@ pub(crate) fn widen_values(
     rows
 }
 
-/// Casts the columns of `left` and `right` that pair a `DECIMAL` with a
-/// `FLOAT` or `DOUBLE` to `DOUBLE`, before a set operation combines them.
+/// Casts the columns of `left` and `right` to their [`widened_types`], before
+/// a set operation combines them.
 pub(crate) fn widen_set_operation_inputs(
     left: LogicalPlan,
     right: LogicalPlan,
@@ -126,42 +276,63 @@ pub(crate) fn widen_set_operation_inputs(
         // DataFusion reports the mismatch.
         return Ok((left, right));
     }
-    let widen: Vec<bool> = left_fields
+    let (left_types, right_types): (Vec<_>, Vec<_>) = left_fields
         .iter()
         .zip(right_fields.iter())
-        .map(|(l, r)| needs_widening([l.data_type(), r.data_type()]))
-        .collect();
-    if !widen.contains(&true) {
-        return Ok((left, right));
-    }
-    Ok((cast_columns(left, &widen)?, cast_columns(right, &widen)?))
+        .map(|(l, r)| widen_pair(l.data_type(), r.data_type()))
+        .unzip();
+    Ok((
+        cast_columns(left, left_types)?,
+        cast_columns(right, right_types)?,
+    ))
 }
 
-/// Projects `plan` with the `DECIMAL` columns marked in `widen` cast to
-/// `DOUBLE`, keeping their names.
-fn cast_columns(plan: LogicalPlan, widen: &[bool]) -> Result<LogicalPlan> {
+/// The [`widened_types`] of two types.
+fn widen_pair(left: &DataType, right: &DataType) -> (DataType, DataType) {
+    widened_types(&[left, right])
+        .and_then(|types| <[DataType; 2]>::try_from(types).ok())
+        .map_or_else(|| (left.clone(), right.clone()), |[l, r]| (l, r))
+}
+
+/// Applies the widening to `expr IN (subquery)`, where `subquery` has one
+/// column.
+pub(crate) fn widen_in_subquery(
+    expr: Expr,
+    subquery: Arc<LogicalPlan>,
+    schema: &DFSchema,
+) -> Result<(Expr, Arc<LogicalPlan>)> {
+    let Ok(from) = expr.get_type(schema) else {
+        return Ok((expr, subquery));
+    };
+    let (to, column) = widen_pair(&from, subquery.schema().field(0).data_type());
+    let subquery = cast_columns(Arc::unwrap_or_clone(subquery), vec![column])?;
+    Ok((cast_if_changed(expr, &from, to), Arc::new(subquery)))
+}
+
+/// Projects `plan` with its columns cast to `types`, keeping their names.
+fn cast_columns(plan: LogicalPlan, types: Vec<DataType>) -> Result<LogicalPlan> {
     let schema = Arc::clone(plan.schema());
-    if !schema
+    if schema
         .fields()
         .iter()
-        .zip(widen)
-        .any(|(f, w)| *w && value_type(f.data_type()).is_decimal())
+        .zip(&types)
+        .all(|(f, t)| f.data_type() == t)
     {
         return Ok(plan);
     }
     let projection: Vec<Expr> = schema
         .iter()
-        .zip(widen)
-        .map(|((qualifier, field), w)| {
+        .zip(types)
+        .map(|((qualifier, field), t)| {
             let column = Expr::Column((qualifier, field).into());
-            if *w && value_type(field.data_type()).is_decimal() {
+            if *field.data_type() == t {
+                column
+            } else {
                 Expr::Alias(Alias::new(
-                    cast(column, DataType::Float64),
+                    cast(column, t),
                     qualifier.cloned(),
                     field.name(),
                 ))
-            } else {
-                column
             }
         })
         .collect();

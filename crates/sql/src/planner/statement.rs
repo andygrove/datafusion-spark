@@ -221,7 +221,25 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             .map(|(c, d)| Ok((c.name.value.clone(), self.plan_expr(d, &empty, ctx)?)))
             .collect::<Result<Vec<_>>>()?;
 
-        if let Some(location) = &table.location {
+        let mut options = HashMap::new();
+        // Spark reads the `path` option as the location.
+        let mut location = table.location.clone();
+        for option in &table.options {
+            let value = match &option.value {
+                Some(ast::Expr::Literal(Literal::String(s))) => s.clone(),
+                Some(other) => other.to_string(),
+                None => "true".to_string(),
+            };
+            if !option.key.eq_ignore_ascii_case("path") {
+                options.insert(option.key.clone(), value);
+            } else if location.replace(value).is_some() {
+                return plan_err!(
+                    "LOCATION and the path option both set the location of a table; only specify one of them"
+                );
+            }
+        }
+
+        if let Some(location) = location {
             let Some(format) = &table.using else {
                 return not_impl_err!(
                     "CREATE TABLE ... LOCATION requires USING <format>"
@@ -232,24 +250,12 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     "CREATE TABLE ... LOCATION ... AS query is not supported"
                 );
             }
-            let options = table
-                .options
-                .iter()
-                .map(|p| {
-                    let value = match &p.value {
-                        Some(ast::Expr::Literal(Literal::String(s))) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => "true".to_string(),
-                    };
-                    (p.key.clone(), value)
-                })
-                .collect::<HashMap<_, _>>();
             let schema = DFSchema::try_from(Schema::new(fields))?;
             return Ok(LogicalPlan::Ddl(DdlStatement::CreateExternalTable(
                 Box::new(
                     CreateExternalTable::builder(
                         name,
-                        location.clone(),
+                        location,
                         format.value.to_uppercase(),
                         Arc::new(schema),
                     )
@@ -323,7 +329,14 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         };
         if insert.by_name {
             for (i, field) in source_schema.fields().iter().enumerate() {
-                value_indices[find_target(field.name())?] = Some(i);
+                let index = find_target(field.name())?;
+                if value_indices[index].is_some() {
+                    return plan_err!(
+                        "Ambiguous column name in the input of INSERT BY NAME: {}",
+                        field.name()
+                    );
+                }
+                value_indices[index] = Some(i);
             }
         } else if insert.columns.is_empty() {
             if source_schema.fields().len() != target_schema.fields().len() {

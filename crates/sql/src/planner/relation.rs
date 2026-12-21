@@ -14,9 +14,15 @@ use datafusion_common::{
 };
 use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::{
-    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, col, lit,
+    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, col, lit,
+    when,
 };
 
+use super::coercion::widen_decimal_float;
+use super::expr::widened_binary;
+use super::using::{
+    QualifiedField, is_internal, key_qualifier, project_visible, visible_fields,
+};
 use super::utils::{Lookup, column_expr, lookup_column};
 use super::{PlannerContext, SparkSqlPlanner, normalize_name, table_reference};
 use crate::ast::{
@@ -71,71 +77,39 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             JoinKind::LeftSemi => JoinType::LeftSemi,
             JoinKind::LeftAnti => JoinType::LeftAnti,
         };
-        let builder = LogicalPlanBuilder::from(left.clone());
-        match &join.constraint {
-            JoinConstraint::None if join_type == JoinType::Inner => {
-                builder.cross_join(right)?.build()
-            }
-            JoinConstraint::None => {
-                builder.join_on(right, join_type, [lit(true)])?.build()
-            }
+        let keys = match &join.constraint {
             JoinConstraint::On(condition) => {
                 let schema = left.schema().join(right.schema())?;
                 let condition = self.plan_expr(condition, &schema, ctx)?;
-                builder.join_on(right, join_type, [condition])?.build()
+                return LogicalPlanBuilder::from(left)
+                    .join_on(right, join_type, [condition])?
+                    .build();
             }
+            JoinConstraint::None => vec![],
             JoinConstraint::Using(columns) => {
-                let names = columns
-                    .iter()
-                    .map(|c| self.using_column(&left, &right, &c.value))
-                    .collect::<Result<Vec<_>>>()?;
-                builder.join_using(right, join_type, names)?.build()
+                columns.iter().map(|c| c.value.clone()).collect()
             }
             JoinConstraint::Natural => {
-                let names: Vec<Column> = left
-                    .schema()
-                    .fields()
-                    .iter()
+                let right = visible_fields(right.schema());
+                visible_fields(left.schema())
+                    .into_iter()
+                    .map(|(_, l)| l.name())
                     .filter(|l| {
-                        right
-                            .schema()
-                            .fields()
-                            .iter()
-                            .any(|r| r.name().eq_ignore_ascii_case(l.name()))
+                        right.iter().any(|(_, r)| r.name().eq_ignore_ascii_case(l))
                     })
-                    .map(|f| Column::from_name(f.name()))
-                    .collect();
-                if names.is_empty() {
-                    builder.cross_join(right)?.build()
-                } else {
-                    builder.join_using(right, join_type, names)?.build()
-                }
-            }
-        }
-    }
-
-    /// The column `name` of a `USING` join, which must be in both inputs.
-    fn using_column(
-        &self,
-        left: &LogicalPlan,
-        right: &LogicalPlan,
-        name: &str,
-    ) -> Result<Column> {
-        let find = |plan: &LogicalPlan| match lookup_column(plan.schema(), None, name) {
-            Lookup::Found(_, f) => Ok(f.name().clone()),
-            Lookup::Ambiguous(c) => {
-                plan_err!(
-                    "USING column {name} is ambiguous, could be: {}",
-                    c.join(", ")
-                )
-            }
-            Lookup::NotFound => {
-                plan_err!("USING column {name} is not in both sides of the join")
+                    .cloned()
+                    .collect()
             }
         };
-        let left_name = find(left)?;
-        find(right)?;
-        Ok(Column::from_name(left_name))
+        if !keys.is_empty() {
+            return join_using(left, right, join_type, &keys);
+        }
+        let builder = LogicalPlanBuilder::from(left);
+        if join_type == JoinType::Inner {
+            builder.cross_join(right)?.build()
+        } else {
+            builder.join_on(right, join_type, [lit(true)])?.build()
+        }
     }
 
     /// Plans a relation in a `FROM` clause.
@@ -213,6 +187,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         if let [single] = name.0.as_slice()
             && let Some(cte) = ctes_lookup(ctx, single)
         {
+            let Some(cte) = cte else {
+                // DataFusion runs recursive queries without Spark's limits on
+                // the number of steps and rows, so one may never end.
+                return not_impl_err!(
+                    "The recursive CTE {single} is not supported: it refers to itself"
+                );
+            };
             return LogicalPlanBuilder::from(cte.as_ref().clone())
                 .alias(TableReference::bare(normalize_name(single)))?
                 .build();
@@ -315,6 +296,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         let Some(alias) = alias else {
             return Ok(plan);
         };
+        let plan = project_visible(plan)?;
         let plan = if alias.columns.is_empty() {
             plan
         } else {
@@ -409,12 +391,97 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
     }
 }
 
-fn ctes_lookup(ctx: &PlannerContext, name: &ast::Ident) -> Option<Arc<LogicalPlan>> {
-    ctx.ctes.get(&normalize_name(name)).cloned().or_else(|| {
+/// Joins on the columns `names`, which must be in both inputs, and projects
+/// the visible keys, then the other columns. See [`super::using`].
+fn join_using(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    join_type: JoinType,
+    names: &[String],
+) -> Result<LogicalPlan> {
+    let schema = left.schema().join(right.schema())?;
+    let mut conditions = vec![];
+    let mut projection = vec![];
+    let mut replaced = vec![];
+    let left_only = matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
+    for name in names {
+        let (left_qualifier, left_field) = using_column(left.schema(), name)?;
+        let (right_qualifier, right_field) = using_column(right.schema(), name)?;
+        let left_key = column_expr(left_qualifier, left_field);
+        let right_key = column_expr(right_qualifier, right_field);
+        conditions.push(widened_binary(
+            left_key.clone(),
+            Operator::Eq,
+            right_key.clone(),
+            &schema,
+        ));
+        if left_only {
+            // Only the left side is visible, so its key keeps its name.
+            replaced.push(left_key.clone());
+            projection.push(left_key);
+            continue;
+        }
+        replaced.extend(
+            [(left_qualifier, &left_key), (right_qualifier, &right_key)]
+                .into_iter()
+                .filter(|(q, _)| q.is_none_or(is_internal))
+                .map(|(_, key)| key.clone()),
+        );
+        let (key, name) = match join_type {
+            JoinType::Right => (right_key, right_field.name()),
+            JoinType::Full => {
+                let sides = widen_decimal_float(vec![left_key, right_key], &schema);
+                let [left_key, right_key]: [Expr; 2] =
+                    sides.try_into().expect("two sides");
+                let key = when(left_key.clone().is_not_null(), left_key)
+                    .otherwise(right_key)?;
+                (key, left_field.name())
+            }
+            _ => (left_key, left_field.name()),
+        };
+        let qualifier = key_qualifier(left_qualifier, right_qualifier);
+        projection.push(key.alias_qualified(Some(qualifier), name));
+    }
+    let joined = LogicalPlanBuilder::from(left)
+        .join_on(right, join_type, conditions)?
+        .build()?;
+    // The key of an earlier join is replaced by the key of this one, and the
+    // keys of a semi or anti join are already first.
+    projection.extend(
+        joined
+            .schema()
+            .iter()
+            .map(|(q, f)| column_expr(q, f))
+            .filter(|column| !replaced.contains(column)),
+    );
+    LogicalPlanBuilder::from(joined)
+        .project(projection)?
+        .build()
+}
+
+/// The column `name` of one input of a `USING` join.
+fn using_column<'s>(schema: &'s DFSchema, name: &str) -> Result<QualifiedField<'s>> {
+    match lookup_column(schema, None, name) {
+        Lookup::Found(q, f) => Ok((q, f)),
+        Lookup::Ambiguous(c) => plan_err!(
+            "USING column {name} is ambiguous, could be: {}",
+            c.join(", ")
+        ),
+        Lookup::NotFound => {
+            plan_err!("USING column {name} is not in both sides of the join")
+        }
+    }
+}
+
+fn ctes_lookup<'c>(
+    ctx: &'c PlannerContext,
+    name: &ast::Ident,
+) -> Option<&'c Option<Arc<LogicalPlan>>> {
+    ctx.ctes.get(&normalize_name(name)).or_else(|| {
         ctx.ctes
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&name.value))
-            .map(|(_, v)| Arc::clone(v))
+            .map(|(_, v)| v)
     })
 }
 
