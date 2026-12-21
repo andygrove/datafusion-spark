@@ -40,6 +40,7 @@ use super::ddl::parse_schema;
 use super::proto::expression::{self as pe, ExprType};
 use super::proto::relation::RelType;
 use super::proto::{self, Expression, Relation};
+use super::select::Item;
 use super::types::{arrow_type, parse_type_string};
 use datafusion_spark_sql::session::SparkSql;
 
@@ -49,6 +50,12 @@ pub struct Planner {
     /// The schema of each relation the client gave a `plan_id`, to resolve its columns by.
     plans: HashMap<i64, DFSchemaRef>,
     next_alias: usize,
+    /// The plans of the enclosing `WithRelations`, by plan id.
+    pub(super) references: HashMap<i64, Relation>,
+    /// The planned subqueries, by the plan id of their relation.
+    pub(super) subqueries: HashMap<i64, LogicalPlan>,
+    /// The schemas of the queries around the one being planned, innermost last.
+    pub(super) outer: Vec<DFSchemaRef>,
     /// The table names that a leaf's own alias hid, such as `t` of `VALUES ... AS t(a)`, with
     /// that alias, so that `t.a` still resolves.
     hidden_names: HashMap<String, String>,
@@ -77,6 +84,9 @@ impl Planner {
             state: ctx.state(),
             plans: HashMap::new(),
             next_alias: 0,
+            references: HashMap::new(),
+            subqueries: HashMap::new(),
+            outer: vec![],
             hidden_names: HashMap::new(),
         }
     }
@@ -204,6 +214,7 @@ impl Planner {
                     None => LogicalPlanBuilder::empty(true).build()?,
                 };
                 let schema = Arc::clone(input.schema());
+                self.prepare_subqueries(&p.expressions, &schema).await?;
                 let mut items = vec![];
                 for e in &p.expressions {
                     items.extend(self.select_items(e, &schema)?);
@@ -213,6 +224,7 @@ impl Planner {
             RelType::Filter(f) => {
                 let input = self.input(&f.input, "filter input").await?;
                 let condition = required(&f.condition, "filter condition")?;
+                self.prepare_subqueries([condition], input.schema()).await?;
                 let cond = self.expr(condition, input.schema())?;
                 LogicalPlanBuilder::from(input).filter(cond)?.build()
             }
@@ -230,6 +242,8 @@ impl Planner {
             }
             RelType::Sort(s) => {
                 let input = self.input(&s.input, "sort input").await?;
+                let keys = s.order.iter().filter_map(|o| o.child.as_deref());
+                self.prepare_subqueries(keys, input.schema()).await?;
                 let order = s
                     .order
                     .iter()
@@ -289,6 +303,8 @@ impl Planner {
             RelType::WithColumns(w) => {
                 let input = self.input(&w.input, "withColumns input").await?;
                 let schema = Arc::clone(input.schema());
+                let exprs = w.aliases.iter().filter_map(|a| a.expr.as_deref());
+                self.prepare_subqueries(exprs, &schema).await?;
                 let mut exprs: Vec<(String, Expr)> = schema
                     .columns()
                     .into_iter()
@@ -306,8 +322,8 @@ impl Planner {
                         None => exprs.push((name.clone(), e)),
                     }
                 }
-                let exprs = exprs.into_iter().map(|(_, e)| e).collect();
-                self.select(input, exprs)
+                let items = exprs.into_iter().map(|(_, e)| Item::Expr(e)).collect();
+                self.select(input, items)
             }
             RelType::WithColumnsRenamed(w) => {
                 let input = self.input(&w.input, "rename input").await?;
@@ -337,6 +353,7 @@ impl Planner {
             RelType::Drop(d) => {
                 let input = self.input(&d.input, "drop input").await?;
                 let schema = Arc::clone(input.schema());
+                self.prepare_subqueries(&d.columns, &schema).await?;
                 let mut dropped: Vec<Column> = vec![];
                 for e in &d.columns {
                     if let Expr::Column(c) = self.expr(e, &schema)? {
@@ -378,6 +395,16 @@ impl Planner {
                 let plan = self.table_function(f).await?;
                 self.leaf(plan)
             }
+            RelType::WithRelations(w) => {
+                for r in &w.references {
+                    if let Some(id) = r.common.as_ref().and_then(|c| c.plan_id) {
+                        self.references.insert(id, r.clone());
+                    }
+                }
+                self.relation(required(&w.root, "WithRelations root")?)
+                    .await
+            }
+            RelType::LateralJoin(j) => self.lateral_join(j).await,
             RelType::Hint(h) => self.relation(required(&h.input, "hint input")?).await,
             RelType::Repartition(r) => {
                 self.relation(required(&r.input, "repartition input")?)
@@ -436,6 +463,11 @@ impl Planner {
         use proto::aggregate::GroupType;
         let input = self.input(&a.input, "aggregate input").await?;
         let schema = Arc::clone(input.schema());
+        let exprs = a
+            .grouping_expressions
+            .iter()
+            .chain(&a.aggregate_expressions);
+        self.prepare_subqueries(exprs, &schema).await?;
         let groups = a
             .grouping_expressions
             .iter()
@@ -494,6 +526,7 @@ impl Planner {
             return LogicalPlanBuilder::from(left).cross_join(right)?.build();
         };
         let schema = Arc::new(left.schema().join(right.schema())?);
+        self.prepare_subqueries([cond], &schema).await?;
         let cond = self.expr(cond, &schema)?;
         LogicalPlanBuilder::from(left)
             .join_on(right, join_type, vec![cond])?
@@ -645,6 +678,8 @@ impl Planner {
                 }
             }
             ExprType::UnresolvedStar(_) => not_impl("* outside a select or count"),
+            ExprType::Window(w) => self.window(w, schema),
+            ExprType::SubqueryExpression(s) => self.subquery(s, schema),
             other => not_impl(format!("expression {}", variant_name(other))),
         }
     }
@@ -675,9 +710,9 @@ impl Planner {
                 Ok(c) => Ok(parts[1..]
                     .iter()
                     .fold(Expr::Column(c), |acc, f| get_field(acc, f.as_str()))),
-                Err(_) => Err(e),
+                Err(_) => self.outer_reference(&parts).ok_or(e),
             },
-            Err(e) => Err(e),
+            Err(e) => self.outer_reference(&parts).ok_or(e),
         }
     }
 
@@ -691,6 +726,18 @@ impl Planner {
         }
         let alias = self.hidden_names.get(&table.to_ascii_lowercase())?;
         Some([vec![alias.clone()], rest.to_vec()].concat())
+    }
+
+    /// The column `parts` names in the innermost query around this one that has it.
+    fn outer_reference(&self, parts: &[String]) -> Option<Expr> {
+        let unhidden = self.unhidden(parts);
+        self.outer.iter().rev().find_map(|schema| {
+            let c = find_column(schema, parts)
+                .ok()
+                .or_else(|| find_column(schema, unhidden.as_deref()?).ok())?;
+            let (_, field) = schema.qualified_field_from_column(&c).ok()?;
+            Some(Expr::OuterReferenceColumn(Arc::clone(field), c))
+        })
     }
 
     fn column(
@@ -1204,8 +1251,107 @@ pub fn spark_name(e: &Expression) -> String {
             let key = x.extraction.as_deref().map(spark_name).unwrap_or_default();
             format!("{child}[{key}]")
         }
+        ExprType::Window(w) => window_name(w),
+        ExprType::SubqueryExpression(s) => {
+            use super::proto::subquery_expression::SubqueryType;
+            match SubqueryType::try_from(s.subquery_type) {
+                Ok(SubqueryType::Exists) => "exists()".into(),
+                Ok(SubqueryType::In) => {
+                    let values: Vec<String> =
+                        s.in_subquery_values.iter().map(spark_name).collect();
+                    format!("({} IN (listquery()))", values.join(", "))
+                }
+                _ => "scalarsubquery()".into(),
+            }
+        }
         _ => "col".into(),
     }
+}
+
+/// Spark's name for a window expression, such as
+/// `rank() OVER (PARTITION BY k ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`.
+fn window_name(w: &pe::Window) -> String {
+    use pe::window::window_frame::{FrameBoundary, FrameType, frame_boundary::Boundary};
+    let function = w
+        .window_function
+        .as_deref()
+        .map(spark_name)
+        .unwrap_or_default();
+    let mut spec = vec![];
+    if !w.partition_spec.is_empty() {
+        let keys: Vec<String> = w.partition_spec.iter().map(spark_name).collect();
+        spec.push(format!("PARTITION BY {}", keys.join(", ")));
+    }
+    if !w.order_spec.is_empty() {
+        let keys: Vec<String> = w.order_spec.iter().map(sort_order_name).collect();
+        spec.push(format!("ORDER BY {}", keys.join(", ")));
+    }
+    let bound = |b: Option<&FrameBoundary>, lower: bool| match b
+        .and_then(|b| b.boundary.as_ref())
+    {
+        Some(Boundary::CurrentRow(_)) => "CURRENT ROW".to_string(),
+        Some(Boundary::Value(v)) => {
+            let n = spark_name(v);
+            match n.strip_prefix('-') {
+                Some(abs) => format!("{abs} PRECEDING"),
+                None if n == "0" => "CURRENT ROW".into(),
+                None => format!("{n} FOLLOWING"),
+            }
+        }
+        _ if lower => "UNBOUNDED PRECEDING".into(),
+        _ => "UNBOUNDED FOLLOWING".into(),
+    };
+    let frame = match &w.frame_spec {
+        Some(f) => {
+            let units = if FrameType::try_from(f.frame_type) == Ok(FrameType::Row) {
+                "ROWS"
+            } else {
+                "RANGE"
+            };
+            format!(
+                "{units} BETWEEN {} AND {}",
+                bound(f.lower.as_deref(), true),
+                bound(f.upper.as_deref(), false)
+            )
+        }
+        None if w.order_spec.is_empty() => {
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into()
+        }
+        None => {
+            let ranking = function.starts_with("row_number(")
+                || function.starts_with("rank(")
+                || function.starts_with("dense_rank(")
+                || function.starts_with("percent_rank(")
+                || function.starts_with("cume_dist(")
+                || function.starts_with("ntile(")
+                || function.starts_with("lag(")
+                || function.starts_with("lead(");
+            if ranking {
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
+            } else {
+                "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
+            }
+        }
+    };
+    spec.push(frame);
+    format!("{function} OVER ({})", spec.join(" "))
+}
+
+fn sort_order_name(o: &pe::SortOrder) -> String {
+    use pe::sort_order::{NullOrdering, SortDirection};
+    let child = o.child.as_deref().map(spark_name).unwrap_or_default();
+    let descending =
+        SortDirection::try_from(o.direction) == Ok(SortDirection::Descending);
+    let nulls_first = match NullOrdering::try_from(o.null_ordering) {
+        Ok(NullOrdering::SortNullsFirst) => true,
+        Ok(NullOrdering::SortNullsLast) => false,
+        _ => !descending,
+    };
+    format!(
+        "{child} {} NULLS {}",
+        if descending { "DESC" } else { "ASC" },
+        if nulls_first { "FIRST" } else { "LAST" }
+    )
 }
 
 fn function_name(name: &str, args: &[Expression], distinct: bool) -> String {

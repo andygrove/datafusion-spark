@@ -40,7 +40,8 @@ let server = SparkConnectServer::with_session_factory(|user| async move {
 ## What is supported
 
 - SQL, planned by `datafusion-spark-sql`, and `selectExpr`/`expr` strings
-- DataFrame relations: projections, filters, joins, aggregates, sorts and set operations
+- DataFrame relations: projections, filters, joins, aggregates, sorts, set operations, windows,
+  subqueries and generators such as `explode`
 - Temporary views
 - `spark.conf`, `printSchema`, `explain` and `show`
 
@@ -51,8 +52,6 @@ Results match Spark only as far as `datafusion-spark` and DataFusion implement S
 - Python and Scala UDFs, artifacts (`addArtifact`), streaming, and cloning sessions
 - `sample` and `randomSplit`, until `datafusion-spark` has Spark's `rand` with a seed
 - `pivot` and `GROUPING SETS` in DataFrame aggregates (SQL has them)
-- Window functions, subqueries, lateral joins and generators such as `explode` in DataFrames
-  (SQL has them)
 - The `stat` functions, such as `crosstab` and `approxQuantile`, and `unpivot`
 - The catalog API (`spark.catalog`), global temporary views, and a Hive metastore
 - Reading and writing files (`spark.read`, `df.write`)

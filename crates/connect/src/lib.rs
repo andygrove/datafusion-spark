@@ -31,10 +31,12 @@
 mod config;
 mod ddl;
 mod error;
+mod generate;
 mod plan;
 mod select;
 mod service;
 mod show;
+mod subquery;
 mod types;
 
 /// The Spark Connect protocol, generated from the `.proto` files of Spark.

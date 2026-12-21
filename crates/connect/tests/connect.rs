@@ -479,6 +479,123 @@ fn ascending(e: Expression) -> pe::SortOrder {
     }
 }
 
+#[tokio::test]
+async fn runs_window_functions() {
+    use pe::window::{WindowFrame, window_frame};
+    let mut client = client().await;
+    let input = sql("SELECT * FROM (VALUES ('a', 1), ('b', 2), ('a', 3)) t(k, v)");
+    let bound = |n: i32| {
+        Some(Box::new(window_frame::FrameBoundary {
+            boundary: Some(window_frame::frame_boundary::Boundary::Value(Box::new(
+                int(n),
+            ))),
+        }))
+    };
+    // row_number().over(Window.partitionBy("k").orderBy("v")), and
+    // sum("v").over(Window.orderBy("v").rangeBetween(-1, 1)) over an INT column
+    let row_number = expr(ExprType::Window(Box::new(pe::Window {
+        window_function: Some(Box::new(call("row_number", vec![]))),
+        partition_spec: vec![col("k")],
+        order_spec: vec![ascending(col("v"))],
+        frame_spec: None,
+    })));
+    let sliding = expr(ExprType::Window(Box::new(pe::Window {
+        window_function: Some(Box::new(call("sum", vec![col("v")]))),
+        partition_spec: vec![],
+        order_spec: vec![ascending(col("v"))],
+        frame_spec: Some(Box::new(WindowFrame {
+            frame_type: window_frame::FrameType::Range as i32,
+            lower: bound(-1),
+            upper: bound(1),
+        })),
+    })));
+    let plan = rel(RelType::Sort(Box::new(Sort {
+        input: Some(Box::new(project(
+            input,
+            vec![col("v"), row_number, sliding],
+        ))),
+        order: vec![ascending(col("v"))],
+        is_global: Some(true),
+    })));
+    let responses = execute(&mut client, plan).await.unwrap();
+    let schema = batches(&responses)[0].schema();
+    assert_eq!(
+        schema.field(1).name(),
+        "row_number() OVER (PARTITION BY k ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED \
+         PRECEDING AND CURRENT ROW)"
+    );
+    assert_eq!(
+        schema.field(2).name(),
+        "sum(v) OVER (ORDER BY v ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)"
+    );
+    let rows: Vec<String> = pretty(&responses)
+        .lines()
+        .skip(3)
+        .filter(|l| l.starts_with("| "))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(rows, ["| 1 | 1 | 3 |", "| 2 | 1 | 6 |", "| 3 | 2 | 5 |"]);
+}
+
+#[tokio::test]
+async fn explodes_arrays_and_maps() {
+    let mut client = client().await;
+    let input = sql(
+        "SELECT * FROM (VALUES (1, array(10, 20), map('x', 1)), (2, array(), map('y', 2)), (3, NULL, NULL)) \
+         t(id, xs, m)",
+    );
+    let alias = |e: Expression, names: &[&str]| {
+        expr(ExprType::Alias(Box::new(pe::Alias {
+            expr: Some(Box::new(e)),
+            name: names.iter().map(|n| n.to_string()).collect(),
+            metadata: None,
+        })))
+    };
+    let cases = [
+        (
+            call("posexplode", vec![col("xs")]),
+            "pos,col",
+            "1 0 10|1 1 20",
+        ),
+        (
+            alias(call("explode_outer", vec![col("xs")]), &["x"]),
+            "x",
+            "1 10|1 20|2|3",
+        ),
+        (call("explode", vec![col("m")]), "key,value", "1 x 1|2 y 2"),
+    ];
+    for (generator, names, expected) in cases {
+        let plan = rel(RelType::Sort(Box::new(Sort {
+            input: Some(Box::new(project(input.clone(), vec![col("id"), generator]))),
+            order: vec![ascending(col("id"))],
+            is_global: Some(true),
+        })));
+        let responses = execute(&mut client, plan).await.unwrap();
+        let schema = batches(&responses)[0].schema();
+        let got: Vec<&str> = schema
+            .fields()
+            .iter()
+            .skip(1)
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(got.join(","), names);
+        let rows: Vec<String> = pretty(&responses)
+            .lines()
+            .skip(3)
+            .filter(|l| l.starts_with("| "))
+            .map(|l| {
+                l.split('|')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        // Nulls print as empty cells, which are dropped here.
+        assert_eq!(rows.join("|"), expected, "{names}");
+    }
+}
+
 async fn command(
     client: &mut SparkConnectServiceClient<Channel>,
     command_type: command::CommandType,
@@ -495,6 +612,52 @@ async fn command(
     let mut stream = client.execute_plan(request).await?.into_inner();
     while stream.message().await?.is_some() {}
     Ok(())
+}
+
+fn with_plan_id(mut r: Relation, id: i64) -> Relation {
+    r.common = Some(RelationCommon {
+        plan_id: Some(id),
+        ..Default::default()
+    });
+    r
+}
+
+#[tokio::test]
+async fn runs_correlated_subqueries() {
+    use subquery_expression::SubqueryType;
+    let mut client = client().await;
+    // t1.where(t2.where(col("t1.c1") == col("t2.c1")).exists())
+    let t1 = sql("VALUES (0, 1), (1, 2) AS t1(c1, c2)");
+    let t2 = with_plan_id(sql("VALUES (0, 2), (0, 3) AS t2(c1, c2)"), 7);
+    let correlated = rel(RelType::Filter(Box::new(Filter {
+        input: Some(Box::new(t2)),
+        condition: Some(call("==", vec![col("t1.c1"), col("t2.c1")])),
+    })));
+    let correlated = with_plan_id(correlated, 8);
+    let exists = expr(ExprType::SubqueryExpression(SubqueryExpression {
+        plan_id: 8,
+        subquery_type: SubqueryType::Exists as i32,
+        ..Default::default()
+    }));
+    let root = rel(RelType::Filter(Box::new(Filter {
+        input: Some(Box::new(t1)),
+        condition: Some(exists),
+    })));
+    let plan = rel(RelType::WithRelations(Box::new(WithRelations {
+        root: Some(Box::new(root)),
+        references: vec![correlated],
+    })));
+    assert_eq!(
+        pretty(&execute(&mut client, plan).await.unwrap()),
+        [
+            "+----+----+",
+            "| c1 | c2 |",
+            "+----+----+",
+            "| 0  | 1  |",
+            "+----+----+",
+        ]
+        .join("\n")
+    );
 }
 
 #[tokio::test]
