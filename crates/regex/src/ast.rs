@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! A parsed Java pattern, and its translation to an equivalent fancy-regex pattern.
+//!
+//! The translation spells out everything that differs between the two dialects, so the
+//! fancy-regex pattern doesn't depend on its flags or on how it reads a construct. Each
+//! character class becomes an explicit list of ranges, and the Java assertions become
+//! lookarounds.
+
+use std::fmt::Write;
+use std::sync::LazyLock;
+
+use crate::charset::CharSet;
+use crate::tables;
+
+/// Counted repeats above this run on fancy-regex's backtracking VM, which counts
+/// repetitions, instead of the regex crate, which expands them up to a size limit.
+const MAX_DELEGATED_REPEAT: usize = 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Node {
+    Empty,
+    Char(char),
+    /// A set of characters. An empty set never matches.
+    Class(CharSet),
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    Group {
+        name: Option<String>,
+        node: Box<Node>,
+    },
+    Look(Look, Box<Node>),
+    Atomic(Box<Node>),
+    Repeat {
+        node: Box<Node>,
+        lo: usize,
+        /// `usize::MAX` for no upper limit.
+        hi: usize,
+        greedy: bool,
+    },
+    Backref {
+        group: usize,
+        case_insensitive: bool,
+    },
+    Assertion(Assertion),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Ahead,
+    AheadNeg,
+    Behind,
+    BehindNeg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Assertion {
+    /// `\A`, and `^` without the `m` flag.
+    StartText,
+    /// `\z`.
+    EndText,
+    /// `\G`.
+    PreviousMatchEnd,
+    /// `^` with the `m` flag: at the start of the text, or after a line terminator that is
+    /// not at the end of the text.
+    StartLine { unix_lines: bool },
+    /// `$` with the `m` flag: at the end of the text, or before a line terminator.
+    EndLine { unix_lines: bool },
+    /// `$` without the `m` flag, and `\Z`: at the end of the text, or before a line
+    /// terminator that ends the text.
+    EndTextOrFinalTerminator { unix_lines: bool },
+    /// `\b`, or `\B` when negated. `unicode` is whether the `U` flag is set.
+    WordBoundary { unicode: bool, negated: bool },
+}
+
+impl Node {
+    /// Whether the node only ever matches the empty string.
+    pub(crate) fn is_zero_width(&self) -> bool {
+        match self {
+            Node::Empty | Node::Assertion(_) | Node::Look(..) => true,
+            Node::Concat(nodes) | Node::Alt(nodes) => {
+                nodes.iter().all(Node::is_zero_width)
+            }
+            Node::Group { node, .. } | Node::Atomic(node) => node.is_zero_width(),
+            _ => false,
+        }
+    }
+
+    fn can_match_empty(&self) -> bool {
+        match self {
+            Node::Char(_) | Node::Class(_) => false,
+            Node::Concat(nodes) => nodes.iter().all(Node::can_match_empty),
+            Node::Alt(nodes) => nodes.iter().any(Node::can_match_empty),
+            Node::Group { node, .. } | Node::Atomic(node) => node.can_match_empty(),
+            Node::Repeat { node, lo, .. } => *lo == 0 || node.can_match_empty(),
+            // A backreference matches empty when the group captured the empty string.
+            Node::Empty | Node::Look(..) | Node::Assertion(_) | Node::Backref { .. } => {
+                true
+            }
+        }
+    }
+
+    fn has_group(&self) -> bool {
+        match self {
+            Node::Group { .. } => true,
+            Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().any(Node::has_group),
+            Node::Atomic(node) | Node::Look(_, node) | Node::Repeat { node, .. } => {
+                node.has_group()
+            }
+            _ => false,
+        }
+    }
+
+    /// Writes the node as a fancy-regex pattern with the default flags.
+    pub(crate) fn translate(&self, out: &mut String) {
+        match self {
+            Node::Empty => out.push_str("(?:)"),
+            Node::Char(c) => push_char(out, *c),
+            Node::Class(set) => match set.single() {
+                Some(c) => push_char(out, c),
+                None => out.push_str(&set.to_class()),
+            },
+            Node::Concat(nodes) => {
+                for node in nodes {
+                    node.translate(out);
+                }
+            }
+            Node::Alt(nodes) => {
+                out.push_str("(?:");
+                for (i, node) in nodes.iter().enumerate() {
+                    if i > 0 {
+                        out.push('|');
+                    }
+                    node.translate(out);
+                }
+                out.push(')');
+            }
+            Node::Group { name, node } => {
+                match name {
+                    Some(name) => write!(out, "(?<{name}>").unwrap(),
+                    None => out.push('('),
+                }
+                node.translate(out);
+                out.push(')');
+            }
+            Node::Look(look, node) => {
+                out.push_str(match look {
+                    Look::Ahead => "(?=",
+                    Look::AheadNeg => "(?!",
+                    Look::Behind => "(?<=",
+                    Look::BehindNeg => "(?<!",
+                });
+                node.translate(out);
+                out.push(')');
+            }
+            Node::Atomic(node) => {
+                out.push_str("(?>");
+                node.translate(out);
+                out.push(')');
+            }
+            Node::Repeat {
+                node,
+                lo,
+                hi,
+                greedy,
+            } => {
+                out.push_str("(?:");
+                node.translate(out);
+                // An empty lookahead changes nothing, but makes fancy-regex run the repeat on
+                // its VM instead of the regex crate. That is needed for large counts, and
+                // for a loop whose body can match empty and captures: Java ends such a loop
+                // with an iteration that matches empty, and keeps what it captured, which
+                // the regex crate never does.
+                let large = *lo > MAX_DELEGATED_REPEAT
+                    || (*hi != usize::MAX && *hi > MAX_DELEGATED_REPEAT);
+                let empty_iteration =
+                    *hi == usize::MAX && node.can_match_empty() && node.has_group();
+                if large || empty_iteration {
+                    out.push_str("(?=)");
+                }
+                out.push(')');
+                match (*lo, *hi) {
+                    (lo, usize::MAX) => write!(out, "{{{lo},}}").unwrap(),
+                    (lo, hi) if lo == hi => write!(out, "{{{lo}}}").unwrap(),
+                    (lo, hi) => write!(out, "{{{lo},{hi}}}").unwrap(),
+                }
+                if !greedy {
+                    out.push('?');
+                }
+            }
+            Node::Backref {
+                group,
+                case_insensitive,
+            } => {
+                if *case_insensitive {
+                    write!(out, "(?i:\\k<{group}>)").unwrap();
+                } else {
+                    write!(out, "\\k<{group}>").unwrap();
+                }
+            }
+            Node::Assertion(assertion) => out.push_str(&assertion.translate()),
+        }
+    }
+}
+
+/// Writes a literal character, escaping anything that isn't an ASCII letter or digit.
+fn push_char(out: &mut String, c: char) {
+    if c.is_ascii_alphanumeric() {
+        out.push(c);
+    } else {
+        write!(out, "\\x{{{:X}}}", c as u32).unwrap();
+    }
+}
+
+const LINE_TERMINATOR: &str = r"[\n\r\x{85}\x{2028}\x{2029}]";
+/// Not between the `\r` and `\n` of a `\r\n`, which Java treats as one line terminator.
+const NOT_IN_CRLF: &str = r"(?!(?<=\r)\n)";
+
+impl Assertion {
+    fn translate(&self) -> String {
+        match *self {
+            Assertion::StartText => r"\A".to_string(),
+            Assertion::EndText => r"\z".to_string(),
+            Assertion::PreviousMatchEnd => r"\G".to_string(),
+            Assertion::StartLine { unix_lines: true } => {
+                r"(?:\A|(?<=\n)(?!\z))".to_string()
+            }
+            Assertion::StartLine { unix_lines: false } => {
+                format!(r"(?:\A|(?<={LINE_TERMINATOR})(?!\z){NOT_IN_CRLF})")
+            }
+            Assertion::EndLine { unix_lines: true } => r"(?=\n|\z)".to_string(),
+            Assertion::EndLine { unix_lines: false } => {
+                format!(r"(?:\z|(?={LINE_TERMINATOR}){NOT_IN_CRLF})")
+            }
+            Assertion::EndTextOrFinalTerminator { unix_lines: true } => {
+                r"(?=\n?\z)".to_string()
+            }
+            Assertion::EndTextOrFinalTerminator { unix_lines: false } => {
+                format!(r"(?:\z|(?=\r\n\z)|(?={LINE_TERMINATOR}\z){NOT_IN_CRLF})")
+            }
+            Assertion::WordBoundary { unicode, negated } => {
+                let words = if unicode {
+                    &*UNICODE_WORD_BOUNDARY
+                } else {
+                    &*WORD_BOUNDARY
+                };
+                if negated {
+                    words.not_boundary.clone()
+                } else {
+                    words.boundary.clone()
+                }
+            }
+        }
+    }
+}
+
+struct WordBoundary {
+    boundary: String,
+    not_boundary: String,
+}
+
+impl WordBoundary {
+    /// Word boundaries from lookarounds that test whether the characters before and after
+    /// the position are word characters.
+    fn new(before: &str, not_before: &str, after: &str, not_after: &str) -> Self {
+        WordBoundary {
+            boundary: format!("(?:{before}{not_after}|{not_before}{after})"),
+            not_boundary: format!("(?:{before}{after}|{not_before}{not_after})"),
+        }
+    }
+}
+
+/// `\b` with the `U` flag, where a word character doesn't depend on its neighbors.
+static UNICODE_WORD_BOUNDARY: LazyLock<WordBoundary> = LazyLock::new(|| {
+    let word = CharSet::from_table(tables::UNICODE_WORD_BOUNDARY).to_class();
+    WordBoundary::new(
+        &format!("(?<={word})"),
+        &format!("(?<!{word})"),
+        &format!("(?={word})"),
+        &format!("(?!{word})"),
+    )
+});
+
+// JDK 17's `\b` without the `U` flag. A character is a word character if it is a letter, a
+// digit or `_`. A non-spacing mark (Mn) instead takes on the status of the character before
+// it, skipping other marks, but only a letter or digit counts there. Java looks back in
+// UTF-16 code units, so a mark after a supplementary character sees a surrogate, as does a
+// supplementary mark that is looked at from its right, and neither is a word character
+// then. tests/java/oracle/Tables.java checks this model against the JVM.
+static WORD_BOUNDARY: LazyLock<WordBoundary> = LazyLock::new(|| {
+    let marks = CharSet::from_table(tables::NON_SPACING_MARK);
+    let mut bmp = CharSet::from_range(0, 0xFFFF);
+    let mut base = CharSet::from_table(tables::LETTER_OR_DIGIT);
+    base.add_char('_');
+    let mut not_marks = marks.clone();
+    not_marks.negate();
+    base.intersect(&not_marks);
+    let mut letter_or_digit_bmp = CharSet::from_table(tables::LETTER_OR_DIGIT);
+    letter_or_digit_bmp.intersect(&bmp);
+    bmp.intersect(&marks);
+    let (base, ld, mark, mark_bmp) = (
+        base.to_class(),
+        letter_or_digit_bmp.to_class(),
+        marks.to_class(),
+        bmp.to_class(),
+    );
+    // the character before the position, seen from its right
+    let before = format!("(?:{base}|{ld}{mark_bmp}+)");
+    // the character after the position, seen from its left
+    let after = format!("(?:(?={base})|(?={mark})(?<={ld}{mark_bmp}*))");
+    let not_after = format!("(?!{base})(?:(?!{mark})|(?<!{ld}{mark_bmp}*))");
+    WordBoundary::new(
+        &format!("(?<={before})"),
+        &format!("(?<!{before})"),
+        &after,
+        &not_after,
+    )
+});

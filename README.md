@@ -64,6 +64,7 @@ for more.
 ## Repository layout
 
 - `crates/spark` – the `datafusion-spark` crate
+- `crates/regex` – `datafusion-spark-regex`, regular expressions with Java's syntax and behavior
 - `crates/sqllogictest` – SQL logic tests for the Spark functions
 - `crates/cli` – `datafusion-spark-cli`, a SQL shell with the Spark functions registered
   (`cargo run -p datafusion-spark-cli`)

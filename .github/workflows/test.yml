@@ -23,3 +23,4 @@ jobs:
       # Unit tests and doctests. `--all-features` includes the `core` feature,
       # which gates `SessionStateBuilderSpark` and its tests.
       - run: cargo test -p datafusion-spark --all-features
+      - run: cargo test -p datafusion-spark-regex

@@ -9,6 +9,8 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 DataFusion expressions that emulate Apache Spark's behavior.
 
 - `crates/spark` – the `datafusion-spark` crate
+- `crates/regex` – the `datafusion-spark-regex` crate, regular expressions that behave like Java's
+  `java.util.regex`, for Spark's regex functions
 - `crates/sqllogictest` – `.slt` tests for the Spark functions
 - `crates/docgen` – generates the `docs/functions` reference from `#[user_doc]` (run `dev/update_function_docs.sh`)
 - `crates/cli` – `datafusion-spark-cli`, a SQL shell for trying the functions (not a default
