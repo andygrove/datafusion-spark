@@ -110,6 +110,20 @@ impl SparkSettings {
     pub fn user(state: &SessionState) -> String {
         Self::of(state).map(|s| s.user.clone()).unwrap_or_default()
     }
+
+    /// `spark.sql.sources.default`, or the source given, as the name of a file format: Spark also
+    /// takes a source's class or package name, such as `org.apache.spark.sql.json`.
+    pub fn source_format(state: &SessionState, given: Option<&str>) -> String {
+        let source = match given {
+            Some(s) => s.to_string(),
+            None => Self::get(state, "spark.sql.sources.default").unwrap_or_default(),
+        };
+        source
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
 }
 
 /// A session's settings, as `spark.conf` reads and writes them: DataFusion's own, and the

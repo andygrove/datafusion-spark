@@ -40,6 +40,7 @@ use super::proto::spark_connect_service_server::{
 use super::proto::*;
 use super::show::show_string;
 use super::types::{client_schema, spark_schema, to_client_batch, tree_string};
+use super::write;
 
 /// The Spark version reported to clients: the one whose Spark Connect protocol this implements.
 const SPARK_VERSION: &str = "4.1.1";
@@ -356,6 +357,22 @@ impl SparkConnectServer {
                     view.name.as_str(),
                     Arc::new(ViewTable::new(plan, None)),
                 )?;
+                Ok(Output {
+                    responses: vec![],
+                    stream: None,
+                })
+            }
+            Some(
+                c @ (CommandType::WriteOperation(_) | CommandType::WriteOperationV2(_)),
+            ) => {
+                let mut planner = Planner::new(ctx);
+                let written = match &c {
+                    CommandType::WriteOperation(w) => planner.write(w).await,
+                    CommandType::WriteOperationV2(w) => planner.write_v2(w).await,
+                    _ => unreachable!(),
+                };
+                write::clear_file_caches(ctx);
+                written?;
                 Ok(Output {
                     responses: vec![],
                     stream: None,

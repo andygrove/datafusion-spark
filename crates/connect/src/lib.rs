@@ -38,6 +38,7 @@ mod service;
 mod show;
 mod subquery;
 mod types;
+mod write;
 
 /// The Spark Connect protocol, generated from the `.proto` files of Spark.
 #[allow(clippy::all, missing_docs, rustdoc::all, unused_qualifications)]

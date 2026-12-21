@@ -75,6 +75,18 @@ const ARITHMETIC: &[&str] = &[
     "java.lang.ArithmeticException",
 ];
 
+/// Spark's error for a table, database or function that does not exist.
+pub(super) fn not_found(kind: &str, name: &str) -> DataFusionError {
+    let class = if kind == "table" {
+        "TABLE_OR_VIEW_NOT_FOUND"
+    } else if kind == "database" {
+        "SCHEMA_NOT_FOUND"
+    } else {
+        "UNRESOLVED_ROUTINE"
+    };
+    DataFusionError::Plan(format!("[{class}] The {kind} `{name}` cannot be found."))
+}
+
 const PARSE: &[&str] = &[
     "org.apache.spark.sql.catalyst.parser.ParseException",
     "org.apache.spark.sql.AnalysisException",

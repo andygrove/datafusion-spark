@@ -41,5 +41,6 @@ uuid = { version = "1", features = ["v4"] }
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }

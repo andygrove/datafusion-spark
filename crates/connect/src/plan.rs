@@ -31,7 +31,9 @@ use datafusion::logical_expr::{
     Aggregate, Case, EmptyRelation, Expr, GroupingSet, Like, LogicalPlan,
     LogicalPlanBuilder, Operator, SortExpr, binary_expr, cast, lit, try_cast,
 };
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{
+    CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionContext,
+};
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -193,8 +195,8 @@ impl Planner {
                         .table(t.unparsed_identifier.as_str())
                         .await?
                         .into_unoptimized_plan(),
-                    Some(proto::read::ReadType::DataSource(_)) => {
-                        return not_impl("reading files");
+                    Some(proto::read::ReadType::DataSource(ds)) => {
+                        self.data_source(ds).await?
                     }
                     None => return plan_err("read without a source"),
                 };
@@ -419,6 +421,83 @@ impl Planner {
             RelType::Sample(_) => not_impl("sample"),
             other => not_impl(format!("relation {}", variant_name(other))),
         }
+    }
+
+    async fn data_source(&self, ds: &proto::read::DataSource) -> Result<LogicalPlan> {
+        let given = match ds.schema.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => Some(struct_schema(&parse_schema(s)?)?),
+            None => None,
+        };
+        let option = |key: &str| {
+            ds.options
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str())
+        };
+        let paths = ds.paths.clone();
+        let mut partitions = match paths.as_slice() {
+            [path] => partition_columns(path),
+            _ => vec![],
+        };
+        // A schema given to the reader can name partition columns: they take its types, and the
+        // files the rest of it.
+        if let Some(s) = &given {
+            for (name, t) in partitions.iter_mut() {
+                if let Ok(f) = s.field_with_name(name) {
+                    *t = f.data_type().clone();
+                }
+            }
+        }
+        let schema = given.as_ref().map(|s| {
+            Schema::new(
+                s.fields()
+                    .iter()
+                    .filter(|f| !partitions.iter().any(|(n, _)| n == f.name()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let format = super::config::SparkSettings::source_format(
+            &self.state,
+            ds.format.as_deref(),
+        );
+        let df = match format.as_str() {
+            "parquet" => {
+                let mut opts =
+                    ParquetReadOptions::default().table_partition_cols(partitions);
+                opts.schema = schema.as_ref();
+                self.ctx.read_parquet(paths, opts).await?
+            }
+            "csv" => {
+                let delimiter = option("sep").or(option("delimiter")).unwrap_or(",");
+                let mut opts = CsvReadOptions::new()
+                    .has_header(option("header") == Some("true"))
+                    .delimiter(*delimiter.as_bytes().first().unwrap_or(&b','))
+                    .file_extension("")
+                    .table_partition_cols(partitions);
+                opts.schema = schema.as_ref();
+                self.ctx.read_csv(paths, opts).await?
+            }
+            "json" => {
+                let opts = JsonReadOptions {
+                    file_extension: "",
+                    table_partition_cols: partitions,
+                    schema: schema.as_ref(),
+                    ..Default::default()
+                };
+                self.ctx.read_json(paths, opts).await?
+            }
+            other => return not_impl(format!("format {other:?}")),
+        };
+        let df = match given {
+            Some(given) => {
+                let names: Vec<&str> =
+                    given.fields().iter().map(|f| f.name().as_str()).collect();
+                df.select_columns(&names)?
+            }
+            None => df,
+        };
+        Ok(df.into_unoptimized_plan())
     }
 
     /// The relation's schema, given as DDL or JSON, names the columns and sets their types: the
@@ -1207,6 +1286,63 @@ fn literal(l: &pe::Literal) -> Result<ScalarValue> {
         }
         other => return not_impl(format!("literal {other:?}")),
     })
+}
+
+/// The partition columns of the files under the local directory `path`, from the `key=value`
+/// directories in it, as Spark discovers them: a column whose values are all integers is an `INT`
+/// or a `BIGINT`, any other a `STRING`.
+fn partition_columns(path: &str) -> Vec<(String, DataType)> {
+    let root = match path.strip_prefix("file://") {
+        Some(p) => std::path::PathBuf::from(p),
+        None if !path.contains("://") => std::path::PathBuf::from(path),
+        None => return vec![],
+    };
+    let mut columns: Vec<(String, Vec<String>)> = vec![];
+    let mut level = vec![root];
+    loop {
+        let mut key: Option<String> = None;
+        let mut values = vec![];
+        let mut next = vec![];
+        for dir in &level {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return vec![];
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some((k, v)) = name.split_once('=') else {
+                    continue;
+                };
+                if key.as_deref().is_some_and(|key| key != k) {
+                    return vec![];
+                }
+                key = Some(k.to_string());
+                values.push(v.to_string());
+                next.push(entry.path());
+            }
+        }
+        match key {
+            Some(k) => columns.push((k, values)),
+            None => break,
+        }
+        level = next;
+    }
+    columns
+        .into_iter()
+        .map(|(k, values)| {
+            let present = values.iter().filter(|v| *v != "__HIVE_DEFAULT_PARTITION__");
+            let t = if present.clone().all(|v| v.parse::<i32>().is_ok()) {
+                DataType::Int32
+            } else if present.clone().all(|v| v.parse::<i64>().is_ok()) {
+                DataType::Int64
+            } else {
+                DataType::Utf8
+            };
+            (k, t)
+        })
+        .collect()
 }
 
 /// The name Spark gives the output column of an unaliased expression.

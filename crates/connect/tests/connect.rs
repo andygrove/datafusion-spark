@@ -623,6 +623,86 @@ fn with_plan_id(mut r: Relation, id: i64) -> Relation {
 }
 
 #[tokio::test]
+async fn writes_and_reads_back_files() {
+    use write_operation::{SaveMode, SaveType};
+    let mut client = client().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out").to_string_lossy().to_string();
+    let write = |mode: SaveMode| {
+        command::CommandType::WriteOperation(WriteOperation {
+            input: Some(sql("SELECT * FROM (VALUES (1, 'a'), (2, 'b')) t(id, v)")),
+            source: Some("parquet".into()),
+            save_type: Some(SaveType::Path(path.clone())),
+            mode: mode as i32,
+            partitioning_columns: vec!["v".into()],
+            ..Default::default()
+        })
+    };
+    command(&mut client, write(SaveMode::ErrorIfExists))
+        .await
+        .unwrap();
+    let again = command(&mut client, write(SaveMode::ErrorIfExists)).await;
+    assert!(
+        again.unwrap_err().message().contains("PATH_ALREADY_EXISTS"),
+        "a second write to the path fails"
+    );
+    command(&mut client, write(SaveMode::Append)).await.unwrap();
+    let read = rel(RelType::Read(Read {
+        read_type: Some(read::ReadType::DataSource(read::DataSource {
+            format: Some("parquet".into()),
+            paths: vec![path.clone()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    }));
+    let overwrite_itself = command::CommandType::WriteOperation(WriteOperation {
+        input: Some(read),
+        source: Some("parquet".into()),
+        save_type: Some(SaveType::Path(path.clone())),
+        mode: SaveMode::Overwrite as i32,
+        ..Default::default()
+    });
+    let refused = command(&mut client, overwrite_itself).await.unwrap_err();
+    assert!(
+        refused.message().contains("UNSUPPORTED_OVERWRITE.PATH"),
+        "{}",
+        refused.message()
+    );
+    let read = rel(RelType::Read(Read {
+        read_type: Some(read::ReadType::DataSource(read::DataSource {
+            format: Some("parquet".into()),
+            paths: vec![path.clone()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    }));
+    let counted = rel(RelType::Aggregate(Box::new(Aggregate {
+        input: Some(Box::new(read)),
+        group_type: aggregate::GroupType::Groupby as i32,
+        grouping_expressions: vec![col("v")],
+        aggregate_expressions: vec![call("count", vec![col("id")])],
+        ..Default::default()
+    })));
+    let sorted = rel(RelType::Sort(Box::new(Sort {
+        input: Some(Box::new(counted)),
+        order: vec![ascending(col("v"))],
+        is_global: Some(true),
+    })));
+    assert_eq!(
+        pretty(&execute(&mut client, sorted).await.unwrap()),
+        [
+            "+---+-----------+",
+            "| v | count(id) |",
+            "+---+-----------+",
+            "| a | 2         |",
+            "| b | 2         |",
+            "+---+-----------+",
+        ]
+        .join("\n")
+    );
+}
+
+#[tokio::test]
 async fn runs_correlated_subqueries() {
     use subquery_expression::SubqueryType;
     let mut client = client().await;
