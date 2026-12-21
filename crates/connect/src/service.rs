@@ -119,7 +119,7 @@ impl SparkConnectServer {
         // sessions are not held up. If two requests create the same session, the first one
         // inserted wins.
         let ctx = (self.new_session)(key.0.clone()).await.map_err(to_status)?;
-        SessionConf::init(&ctx);
+        SessionConf::init(&ctx, &key.0);
         let session = Arc::new(Session {
             ctx,
             server_side_session_id: Uuid::new_v4().to_string(),

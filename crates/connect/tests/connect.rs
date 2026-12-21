@@ -57,9 +57,24 @@ fn expr(expr_type: ExprType) -> Expression {
     }
 }
 
+fn col(name: &str) -> Expression {
+    expr(ExprType::UnresolvedAttribute(pe::UnresolvedAttribute {
+        unparsed_identifier: name.into(),
+        ..Default::default()
+    }))
+}
+
 fn long(v: i64) -> Expression {
     expr(ExprType::Literal(pe::Literal {
         literal_type: Some(LiteralType::Long(v)),
+        ..Default::default()
+    }))
+}
+
+fn call(name: &str, args: Vec<Expression>) -> Expression {
+    expr(ExprType::UnresolvedFunction(pe::UnresolvedFunction {
+        function_name: name.into(),
+        arguments: args,
         ..Default::default()
     }))
 }
@@ -141,7 +156,10 @@ async fn runs_sql_and_sends_spark_types() {
         Some(data_type::Kind::String(_))
     ));
     // `TIMESTAMP` is in the session time zone, not `TIMESTAMP_NTZ`.
-    let plan = sql("SELECT TIMESTAMP'2024-01-02 03:04:05' AS t");
+    let plan = rel(RelType::Project(Box::new(Project {
+        input: Some(Box::new(sql("SELECT TIMESTAMP'2024-01-02 03:04:05' AS t"))),
+        expressions: vec![col("t")],
+    })));
     let responses = execute(&mut client, plan).await.unwrap();
     let schema = responses.iter().find_map(|r| r.schema.clone()).unwrap();
     let Some(data_type::Kind::Struct(s)) = schema.kind else {
@@ -151,6 +169,42 @@ async fn runs_sql_and_sends_spark_types() {
         s.fields[0].data_type.as_ref().unwrap().kind,
         Some(data_type::Kind::Timestamp(_))
     ));
+}
+
+#[tokio::test]
+async fn runs_dataframe_plans_with_spark_names() {
+    let mut client = client().await;
+    // spark.range(6).filter(col("ID") % 2 == 0).select(col("id") * 10)
+    let range = rel(RelType::Range(Range {
+        start: None,
+        end: 6,
+        step: 1,
+        num_partitions: None,
+    }));
+    let filter = rel(RelType::Filter(Box::new(Filter {
+        input: Some(Box::new(range)),
+        condition: Some(call(
+            "==",
+            vec![call("%", vec![col("ID"), long(2)]), long(0)],
+        )),
+    })));
+    let project = rel(RelType::Project(Box::new(Project {
+        input: Some(Box::new(filter)),
+        expressions: vec![call("*", vec![col("id"), long(10)])],
+    })));
+    assert_eq!(
+        pretty(&execute(&mut client, project).await.unwrap()),
+        [
+            "+-----------+",
+            "| (id * 10) |",
+            "+-----------+",
+            "| 0         |",
+            "| 20        |",
+            "| 40        |",
+            "+-----------+",
+        ]
+        .join("\n")
+    );
 }
 
 #[tokio::test]
@@ -200,12 +254,12 @@ async fn formats_show_like_spark() {
 #[tokio::test]
 async fn reports_analysis_errors_as_spark_exceptions() {
     let mut client = client().await;
-    let query = sql("SELECT nope FROM (SELECT 1 AS a)");
-    let status = execute(&mut client, query).await.unwrap_err();
-    assert!(
-        status.message().contains("Cannot resolve column `nope`"),
-        "{status:?}"
-    );
+    let project = rel(RelType::Project(Box::new(Project {
+        input: Some(Box::new(sql("SELECT 1 AS a"))),
+        expressions: vec![col("nope")],
+    })));
+    let status = execute(&mut client, project).await.unwrap_err();
+    assert!(status.message().contains("UNRESOLVED_COLUMN"), "{status:?}");
     // PySpark raises the exception class named in the details' ErrorInfo.
     let details = String::from_utf8_lossy(status.details()).to_string();
     assert!(
@@ -403,6 +457,28 @@ async fn parses_ddl_schemas() {
     assert_eq!(fields, vec![("a".into(), true), ("b".into(), false)]);
 }
 
+fn project(input: Relation, expressions: Vec<Expression>) -> Relation {
+    rel(RelType::Project(Box::new(Project {
+        input: Some(Box::new(input)),
+        expressions,
+    })))
+}
+
+fn int(v: i32) -> Expression {
+    expr(ExprType::Literal(pe::Literal {
+        literal_type: Some(LiteralType::Integer(v)),
+        ..Default::default()
+    }))
+}
+
+fn ascending(e: Expression) -> pe::SortOrder {
+    pe::SortOrder {
+        child: Some(Box::new(e)),
+        direction: pe::sort_order::SortDirection::Ascending as i32,
+        null_ordering: pe::sort_order::NullOrdering::SortNullsFirst as i32,
+    }
+}
+
 async fn command(
     client: &mut SparkConnectServiceClient<Channel>,
     command_type: command::CommandType,
@@ -470,4 +546,42 @@ async fn takes_sessions_from_the_factory() {
         "{}",
         pretty(&responses)
     );
+}
+
+#[tokio::test]
+async fn joins_aggregates_and_sorts() {
+    let mut client = client().await;
+    let left = sql("SELECT * FROM VALUES (1, 'a'), (1, 'b'), (2, 'c') t(k, v)");
+    let right = sql("SELECT * FROM VALUES (1, 10), (2, 20) u(k, w)");
+    let joined = rel(RelType::Join(Box::new(Join {
+        left: Some(Box::new(left)),
+        right: Some(Box::new(right)),
+        join_type: join::JoinType::Inner as i32,
+        using_columns: vec!["k".into()],
+        ..Default::default()
+    })));
+    let aggregated = rel(RelType::Aggregate(Box::new(Aggregate {
+        input: Some(Box::new(joined)),
+        group_type: aggregate::GroupType::Groupby as i32,
+        grouping_expressions: vec![col("k")],
+        aggregate_expressions: vec![
+            call("count", vec![int(1)]),
+            call("sum", vec![col("w")]),
+        ],
+        ..Default::default()
+    })));
+    let sorted = rel(RelType::Sort(Box::new(Sort {
+        input: Some(Box::new(project(
+            aggregated,
+            vec![expr(
+                ExprType::UnresolvedStar(pe::UnresolvedStar::default()),
+            )],
+        ))),
+        order: vec![ascending(col("k"))],
+        is_global: Some(true),
+    })));
+    let text = pretty(&execute(&mut client, sorted).await.unwrap());
+    assert!(text.contains("| k | count(1) | sum(w) |"), "{text}");
+    assert!(text.contains("| 1 | 2        | 20     |"), "{text}");
+    assert!(text.contains("| 2 | 1        | 20     |"), "{text}");
 }

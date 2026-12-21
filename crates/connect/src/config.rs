@@ -91,6 +91,7 @@ fn default(key: &str) -> Option<String> {
 #[derive(Debug, Default, Clone)]
 pub struct SparkSettings {
     values: BTreeMap<String, String>,
+    user: String,
 }
 
 impl SparkSettings {
@@ -104,6 +105,11 @@ impl SparkSettings {
             .and_then(|s| s.values.get(key).cloned())
             .or_else(|| default(key))
     }
+
+    /// The user the client connected as, which Spark's `current_user()` returns.
+    pub fn user(state: &SessionState) -> String {
+        Self::of(state).map(|s| s.user.clone()).unwrap_or_default()
+    }
 }
 
 /// A session's settings, as `spark.conf` reads and writes them: DataFusion's own, and the
@@ -111,9 +117,12 @@ impl SparkSettings {
 pub struct SessionConf;
 
 impl SessionConf {
-    /// Gives the session of `ctx` its Spark settings.
-    pub fn init(ctx: &SessionContext) {
-        let settings = SparkSettings::default();
+    /// Gives the session of `ctx` its Spark settings, for the client's `user`.
+    pub fn init(ctx: &SessionContext, user: &str) {
+        let settings = SparkSettings {
+            values: BTreeMap::new(),
+            user: user.to_string(),
+        };
         ctx.state_ref()
             .write()
             .config_mut()

@@ -7,7 +7,7 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 # datafusion-spark-connect
 
 A [Spark Connect] server for [Apache DataFusion]. PySpark and the other Spark Connect clients
-can run SQL queries on DataFusion, with the Spark functions of
+can run SQL and DataFrame queries on DataFusion, with the Spark functions of
 [`datafusion-spark`](../spark) and the Spark SQL planner of [`datafusion-spark-sql`](../sql).
 
 ```shell
@@ -19,8 +19,7 @@ from pyspark.sql import SparkSession
 
 spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 spark.sql("SELECT xxhash64(1)").show()
-spark.createDataFrame([(1, "a")], "id INT, s STRING").createOrReplaceTempView("t")
-spark.sql("SELECT * FROM t").show()
+spark.range(5).filter("id % 2 = 0").show()
 ```
 
 The server implements the Spark Connect protocol of Spark 4.1.1. Building it needs `protoc`.
@@ -40,8 +39,9 @@ let server = SparkConnectServer::with_session_factory(|user| async move {
 
 ## What is supported
 
-- SQL, planned by `datafusion-spark-sql`, with parameters
-- `createDataFrame` from local data, `spark.table` and temporary views
+- SQL, planned by `datafusion-spark-sql`, and `selectExpr`/`expr` strings
+- DataFrame relations: projections, filters, joins, aggregates, sorts and set operations
+- Temporary views
 - `spark.conf`, `printSchema`, `explain` and `show`
 
 Results match Spark only as far as `datafusion-spark` and DataFusion implement Spark's behavior.
@@ -49,8 +49,10 @@ Results match Spark only as far as `datafusion-spark` and DataFusion implement S
 ## Not supported
 
 - Python and Scala UDFs, artifacts (`addArtifact`), streaming, and cloning sessions
-- DataFrame operations such as `select`, `filter`, `join` and `groupBy`, and `spark.range`. Run
-  them as SQL instead.
+- `sample` and `randomSplit`, until `datafusion-spark` has Spark's `rand` with a seed
+- `pivot` and `GROUPING SETS` in DataFrame aggregates (SQL has them)
+- Window functions, subqueries, lateral joins and generators such as `explode` in DataFrames
+  (SQL has them)
 - The `stat` functions, such as `crosstab` and `approxQuantile`, and `unpivot`
 - The catalog API (`spark.catalog`), global temporary views, and a Hive metastore
 - Reading and writing files (`spark.read`, `df.write`)
@@ -61,6 +63,9 @@ An unsupported feature fails with an error that says so.
 
 ## Differences from Spark
 
+- Functions called through the DataFrame API, such as `F.coalesce`, go straight to the
+  registered function. They do not get the argument widening that the SQL planner applies, so
+  their result types can differ from the same call in SQL.
 - `show()` prints binary values, maps and intervals the way Arrow formats them: `0102` for
   `[01 02]`, `{a: 1}` for `{a -> 1}`, and Arrow's interval formats.
 - `cache()`, `persist()` and `unpersist()` do nothing. `sameSemantics` compares the plans the
