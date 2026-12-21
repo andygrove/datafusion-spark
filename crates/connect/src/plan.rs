@@ -423,6 +423,20 @@ impl Planner {
             // Spark samples by comparing `rand(seed)` with the bounds, and datafusion-spark has
             // no `rand` that takes a seed yet.
             RelType::Sample(_) => not_impl("sample"),
+            RelType::Unpivot(u) => self.unpivot(u).await,
+            RelType::ToSchema(t) => self.conform_to_schema(t).await,
+            RelType::Cov(c) => {
+                self.stat_pair(&c.input, &c.col1, &c.col2, "covar_samp")
+                    .await
+            }
+            RelType::Corr(c) => {
+                if c.method.as_deref().is_some_and(|m| m != "pearson") {
+                    return not_impl("correlation methods other than pearson");
+                }
+                self.stat_pair(&c.input, &c.col1, &c.col2, "corr").await
+            }
+            RelType::ApproxQuantile(q) => self.approx_quantile(q).await,
+            RelType::Crosstab(c) => self.crosstab(c).await,
             other => not_impl(format!("relation {}", variant_name(other))),
         }
     }

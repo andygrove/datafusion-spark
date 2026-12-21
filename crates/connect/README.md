@@ -41,7 +41,8 @@ let server = SparkConnectServer::with_session_factory(|user| async move {
 
 - SQL, planned by `datafusion-spark-sql`, and `selectExpr`/`expr` strings
 - DataFrame relations: projections, filters, joins, aggregates, sorts, set operations, windows,
-  subqueries and generators such as `explode`
+  subqueries, generators such as `explode`, and the `stat` functions `cov`, `corr`,
+  `approxQuantile` and `crosstab`
 - Reading and writing Parquet, CSV and JSON files, temporary views and the catalog API
 - `spark.conf`, `printSchema`, `explain` and `show`
 
@@ -51,8 +52,8 @@ Results match Spark only as far as `datafusion-spark` and DataFusion implement S
 
 - Python and Scala UDFs, artifacts (`addArtifact`), streaming, and cloning sessions
 - `sample` and `randomSplit`, until `datafusion-spark` has Spark's `rand` with a seed
-- `pivot` and `GROUPING SETS` in DataFrame aggregates (SQL has them)
-- The `stat` functions, such as `crosstab` and `approxQuantile`, and `unpivot`
+- `pivot` and `GROUPING SETS` in DataFrame aggregates (SQL has them), and correlation methods
+  other than Pearson
 - Global temporary views, a Hive metastore or any catalog other than DataFusion's
 - Data sources other than Parquet, CSV and JSON files
 - SQL parameters that are not literals

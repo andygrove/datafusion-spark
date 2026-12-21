@@ -905,3 +905,46 @@ async fn joins_aggregates_and_sorts() {
     assert!(text.contains("| 1 | 2        | 20     |"), "{text}");
     assert!(text.contains("| 2 | 1        | 20     |"), "{text}");
 }
+
+#[tokio::test]
+async fn runs_stat_functions() {
+    let mut client = client().await;
+    let input = sql(
+        "SELECT * FROM VALUES (1, 'a', 2.0D), (1, 'b', 4.0D), (2, 'a', 6.0D) t(k, v, x)",
+    );
+    let crosstab = rel(RelType::Crosstab(Box::new(StatCrosstab {
+        input: Some(Box::new(input.clone())),
+        col1: "k".into(),
+        col2: "v".into(),
+    })));
+    let sorted = rel(RelType::Sort(Box::new(Sort {
+        input: Some(Box::new(crosstab)),
+        order: vec![ascending(col("k_v"))],
+        is_global: Some(true),
+    })));
+    let text = pretty(&execute(&mut client, sorted).await.unwrap());
+    assert!(text.contains("| k_v | a | b |"), "{text}");
+    assert!(text.contains("| 1   | 1 | 1 |"), "{text}");
+    assert!(text.contains("| 2   | 1 | 0 |"), "{text}");
+
+    let cov = rel(RelType::Cov(Box::new(StatCov {
+        input: Some(Box::new(input.clone())),
+        col1: "k".into(),
+        col2: "x".into(),
+    })));
+    let text = pretty(&execute(&mut client, cov).await.unwrap());
+    assert!(text.contains("| 1.0 "), "{text}");
+
+    let unpivot = rel(RelType::Unpivot(Box::new(Unpivot {
+        input: Some(Box::new(sql("SELECT 1 AS id, 10 AS a, 20 AS b"))),
+        ids: vec![col("id")],
+        values: Some(unpivot::Values {
+            values: vec![col("a"), col("b")],
+        }),
+        variable_column_name: "name".into(),
+        value_column_name: "value".into(),
+    })));
+    let text = pretty(&execute(&mut client, unpivot).await.unwrap());
+    assert!(text.contains("| 1  | a    | 10    |"), "{text}");
+    assert!(text.contains("| 1  | b    | 20    |"), "{text}");
+}
