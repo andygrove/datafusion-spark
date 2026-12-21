@@ -25,4 +25,14 @@ The behavior was established by testing JDK 17 as a black box, not from its sour
 `tests/java` holds the corpus of patterns, the expected results generated on a JVM, and the
 programs that generate them and the tables in `src/tables.rs`.
 
+## Benchmarks
+
+`benches/java_regex.rs` times common Spark patterns, and `benches/java/Bench.java` runs the same
+patterns on the same rows with `java.util.regex`:
+
+```shell
+cargo bench -p datafusion-spark-regex
+java crates/regex/benches/java/Bench.java
+```
+
 [fancy-regex]: https://crates.io/crates/fancy-regex

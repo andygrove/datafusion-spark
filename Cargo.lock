@@ -2233,6 +2233,7 @@ dependencies = [
 name = "datafusion-spark-regex"
 version = "56.1.0"
 dependencies = [
+ "criterion",
  "fancy-regex",
  "regex-syntax",
 ]
