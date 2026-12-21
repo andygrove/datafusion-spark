@@ -31,8 +31,8 @@ use datafusion_expr::{
 };
 
 use super::coercion::{
-    common_type_arguments, unify_rows, value_type, widen_decimal_float,
-    widen_decimal_float_from, widen_in_subquery,
+    unify_rows, value_type, widen_decimal_float, widen_function_arguments,
+    widen_in_subquery,
 };
 use super::using::{QualifiedField, is_internal, visible_fields};
 use super::utils::{
@@ -1162,8 +1162,9 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         }
 
         if name == "make_map" || name == "map" {
-            let (mut args, _) =
+            let (args, _) =
                 self.plan_function_args(&name, &function.args, schema, ctx)?;
+            let mut args = widen_function_arguments(&name, args, schema);
             for planner in self.context.get_expr_planners() {
                 match planner.plan_make_map(args)? {
                     PlannerResult::Planned(expr) => return Ok(expr),
@@ -1189,10 +1190,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 args,
                 arg_names,
             )?;
-            let args = match common_type_arguments(&name) {
-                Some(from) => widen_decimal_float_from(args, from, schema),
-                None => args,
-            };
+            let args = widen_function_arguments(&name, args, schema);
             let mut raw = RawScalarExpr { func, args };
             for planner in self.context.get_expr_planners() {
                 match planner.plan_scalar(raw, schema)? {

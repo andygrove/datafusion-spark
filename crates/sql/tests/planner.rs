@@ -10,7 +10,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::{Result, ScalarValue, TableReference};
 use datafusion::error::DataFusionError;
@@ -1164,6 +1164,41 @@ async fn nested_decimals_and_doubles_compare_as_doubles() {
             .await
             .len(),
         3
+    );
+}
+
+#[tokio::test]
+async fn map_widens_keys_and_values_separately() {
+    let map = |key: DataType, value: DataType| {
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", key, false),
+                        Field::new("value", value, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        )
+    };
+    assert_eq!(
+        types("SELECT map(1.5, 'a', CAST(1e-20 AS DOUBLE), 'b')").await,
+        [map(DataType::Float64, DataType::Utf8)]
+    );
+    assert_eq!(
+        types("SELECT map('k', 1.5, 'j', CAST(1e-20 AS DOUBLE))").await,
+        [map(DataType::Utf8, DataType::Float64)]
+    );
+    assert_eq!(
+        rows(
+            "SELECT map(1.5, 'a', CAST(1e-16 AS DOUBLE), 'b', CAST(2e-16 AS DOUBLE), 'c') AS m"
+        )
+        .await,
+        ["m", "{1.5: a, 1e-16: b, 2e-16: c}"]
     );
 }
 

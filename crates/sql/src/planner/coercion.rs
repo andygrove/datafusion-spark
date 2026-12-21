@@ -185,7 +185,7 @@ pub(crate) fn unify_rows(rows: Vec<Vec<Expr>>, schema: &DFSchema) -> Vec<Vec<Exp
 
 /// Applies [`widen_decimal_float`] to `exprs[from..]`, leaving the leading
 /// arguments, such as the condition of `if`, as they are.
-pub(crate) fn widen_decimal_float_from(
+fn widen_decimal_float_from(
     mut exprs: Vec<Expr>,
     from: usize,
     schema: &DFSchema,
@@ -198,9 +198,46 @@ pub(crate) fn widen_decimal_float_from(
     exprs
 }
 
+/// Applies Spark's widening to the arguments of the functions that give some
+/// of their arguments one common type.
+pub(crate) fn widen_function_arguments(
+    function: &str,
+    args: Vec<Expr>,
+    schema: &DFSchema,
+) -> Vec<Expr> {
+    if matches!(function, "map" | "make_map") {
+        return widen_map_arguments(args, schema);
+    }
+    match common_type_arguments(function) {
+        Some(from) => widen_decimal_float_from(args, from, schema),
+        None => args,
+    }
+}
+
+/// Widens the keys and the values of `map(k1, v1, k2, v2, ...)` separately.
+fn widen_map_arguments(args: Vec<Expr>, schema: &DFSchema) -> Vec<Expr> {
+    if args.len() < 4 || !args.len().is_multiple_of(2) {
+        // DataFusion reports an odd number of arguments.
+        return args;
+    }
+    let (mut keys, mut values) = (vec![], vec![]);
+    for (i, arg) in args.into_iter().enumerate() {
+        if i % 2 == 0 {
+            keys.push(arg);
+        } else {
+            values.push(arg);
+        }
+    }
+    widen_decimal_float(keys, schema)
+        .into_iter()
+        .zip(widen_decimal_float(values, schema))
+        .flat_map(|(key, value)| [key, value])
+        .collect()
+}
+
 /// The argument position from which a function's arguments share Spark's
 /// common type, for the functions that widen their arguments to one type.
-pub(crate) fn common_type_arguments(function: &str) -> Option<usize> {
+fn common_type_arguments(function: &str) -> Option<usize> {
     match function {
         "coalesce" | "nvl" | "ifnull" | "nullif" | "greatest" | "least" | "array" => {
             Some(0)

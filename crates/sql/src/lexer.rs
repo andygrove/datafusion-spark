@@ -393,60 +393,77 @@ pub fn string_value(text: &str) -> String {
     unescape(body)
 }
 
+/// Spark builds the string from UTF-16 code units, so `\u` escapes of a
+/// surrogate pair combine into one character. Java's UTF-8 encoder then turns
+/// a lone surrogate into `?`, and so does this.
 fn unescape(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
+    let chars: Vec<char> = body.chars().collect();
+    let hex_at = |start: usize, len: usize| -> Option<u32> {
+        let digits = chars.get(start..start + len)?;
+        digits.iter().all(char::is_ascii_hexdigit).then(|| {
+            digits
+                .iter()
+                .fold(0, |n, c| n * 16 + c.to_digit(16).unwrap())
+        })
+    };
+    let mut units: Vec<u16> = Vec::with_capacity(body.len());
+    let push = |units: &mut Vec<u16>, c: char| {
+        units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' || i + 1 == chars.len() {
+            push(&mut units, c);
+            i += 1;
             continue;
         }
-        let Some(next) = chars.next() else {
-            out.push('\\');
-            break;
-        };
-        match next {
-            '0' if !chars.peek().is_some_and(|c| c.is_digit(8)) => out.push('\0'),
-            '0'..='3' => {
-                // An octal escape `\ooo`, if three octal digits follow.
-                let rest: String = chars.clone().take(2).collect();
-                if rest.len() == 2 && rest.chars().all(|c| c.is_digit(8)) {
-                    let code = u32::from_str_radix(&format!("{next}{rest}"), 8).unwrap();
-                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                    chars.next();
-                    chars.next();
-                } else {
-                    out.push(next);
-                }
+        i += 1;
+        let next = chars[i];
+        if let (Some(code), 'u') = (hex_at(i + 1, 4), next) {
+            units.push(code as u16);
+            i += 5;
+        } else if let (Some(code), 'U') = (hex_at(i + 1, 8), next) {
+            // Spark does not check the range, and keeps the low 16 bits of
+            // each unit as Java's `toChar` does.
+            if code < 0x10000 {
+                units.push(code as u16);
+            } else {
+                units.push(((code - 0x10000) / 0x400 + 0xD800) as u16);
+                units.push(((code - 0x10000) % 0x400 + 0xDC00) as u16);
             }
-            'u' => {
-                let hex: String = chars.clone().take(4).collect();
-                match (hex.len() == 4)
-                    .then(|| u32::from_str_radix(&hex, 16).ok())
-                    .flatten()
-                    .and_then(char::from_u32)
-                {
-                    Some(ch) => {
-                        out.push(ch);
-                        for _ in 0..4 {
-                            chars.next();
-                        }
-                    }
-                    None => out.push('u'),
+            i += 9;
+        } else if let [
+            first @ ('0' | '1'),
+            second @ '0'..='7',
+            third @ '0'..='7',
+            ..,
+        ] = chars[i..]
+        {
+            let digit = |c: char| c.to_digit(8).unwrap();
+            units.push((digit(first) * 64 + digit(second) * 8 + digit(third)) as u16);
+            i += 3;
+        } else {
+            match next {
+                '0' => units.push(0),
+                'b' => units.push(0x8),
+                'n' => push(&mut units, '\n'),
+                'r' => push(&mut units, '\r'),
+                't' => push(&mut units, '\t'),
+                'Z' => units.push(0x1A),
+                // Kept, so that LIKE patterns can escape wildcards.
+                '%' | '_' => {
+                    push(&mut units, '\\');
+                    push(&mut units, next);
                 }
+                other => push(&mut units, other),
             }
-            'b' => out.push('\u{8}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'Z' => out.push('\u{1A}'),
-            // Kept, so that LIKE patterns can escape wildcards.
-            '%' => out.push_str("\\%"),
-            '_' => out.push_str("\\_"),
-            other => out.push(other),
+            i += 1;
         }
     }
-    out
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or('?'))
+        .collect()
 }
 
 /// The name in a backtick-quoted identifier token.
@@ -506,6 +523,18 @@ mod tests {
         assert_eq!(string_value(r"'a\'b'"), "a'b");
         assert_eq!(string_value(r"r'\n'"), r"\n");
         assert_eq!(string_value(r"'A\101\t'"), "AA\t");
+        // Escapes as Spark's `unescapeSQLString` reads them.
+        assert_eq!(string_value(r"'\U0001F600'"), "\u{1F600}");
+        assert_eq!(string_value(r"'\U00000041'"), "A");
+        assert_eq!(string_value(r"'\uD83D\uDE00'"), "\u{1F600}");
+        assert_eq!(string_value(r"'\uD83Dx'"), "?x");
+        assert_eq!(string_value(r"'\u004'"), "u004");
+        assert_eq!(string_value(r"'\200'"), "200");
+        assert_eq!(string_value(r"'\177'"), "\u{7F}");
+        assert_eq!(string_value(r"'\01x'"), "\x001x");
+        assert_eq!(string_value(r"'\0'"), "\0");
+        assert_eq!(string_value(r"'\%\_\q'"), r"\%\_q");
+        assert_eq!(string_value(r"'a\'"), r"a\");
         assert_eq!(quoted_ident_value("`x``y`"), "x`y");
     }
 
