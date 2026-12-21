@@ -122,6 +122,13 @@ i: baa
 p: ^$
 i:
 i: \n
+p: (?m)^
+i:
+i: a
+p: (?dm)^
+i:
+p: (?m)^$
+i:
 p: (?m)^$
 i: a\n\nb
 i: \r\n
@@ -189,6 +196,12 @@ i: é
 i: aéb
 p: \b{g}
 i: e\u{301}a
+p: \b{2}
+i: ab cd
+p: a\b{0,}b
+i: ab a b
+p: \B{1,2}
+i: abc
 
 ## case insensitivity
 p: (?i)a
@@ -516,6 +529,26 @@ p: a{2147483647}
 p: a{2147483648}
 p: (?:a|b)*?c
 i: ababc
+p: (?:ab)*
+i: ababa
+p: (?:ab){2}
+i: abababab
+p: (?i:ab)+
+i: aBAbx
+p: (?:a(?i)b)+
+i: aBaBAB
+p: \Qab\E*
+i: abbb a
+p: (?:\Qab\E)+
+i: ababab
+p: (?:a(?=b))+b
+i: aab ab
+p: (?<=(?:ab)+)c
+i: ababc abc bc
+p: (?<=a{2,1001})b
+i: aaab
+p: (?:(?:a{600}){600})?b
+i: b
 p: (a*)*
 i: aa
 p: (a*)+
@@ -608,6 +641,10 @@ p: (?>a+)a
 i: aaa
 p: (?>(a))b
 i: ab
+p: (?>(a))b|a
+i: ac
+p: (?:(a)b)|a
+i: ac
 
 ## lookaround
 p: a(?=b)
@@ -1057,6 +1094,14 @@ p: (?iU)(é)\1
 i: éÉ
 p: (?i)(a)(?u)(b)\1\2
 i: abAB
+p: (a)\1(?i)(b)\2
+i: aAbB aabB
+p: (a)\1(?iu)(\x{E9})\2
+i: aA\u{E9}\u{C9} aa\u{E9}\u{C9}
+p: \2(a)(b)
+i: ab
+p: (a)(?:\1|(b))+
+i: aab
 
 ## translation
 p: (?<first>a)(b)(?<third>c)\k<third>\2\k<first>
@@ -1075,6 +1120,96 @@ p: (a)|(b)|(c)
 i: cba
 p: (?i)straße
 i: STRASSE strasse STRAßE
+
+## lookbehind lengths
+p: (?<=a+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=a*)c
+i: aabbc abc xyc bcc\nc
+p: (?<=a?)c
+i: aabbc abc xyc bcc\nc
+p: (?<=a{2,})c
+i: aabbc abc xyc bcc\nc
+p: (?<=a{1,3})c
+i: aabbc abc xyc bcc\nc
+p: (?<=[ab]+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=\w+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=.*)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:ab)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:ab)*)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:ab)?)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:ab){2,})c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:ab){1,3})c
+i: aabbc abc xyc bcc\nc
+p: (?<=(a)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(ab)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a|b)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a|bc)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=a|bc+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a+)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a+))c
+i: aabbc abc xyc bcc\nc
+p: (?<=(a+))c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a+b))c
+i: aabbc abc xyc bcc\nc
+p: (?<=a+b)c
+i: aabbc abc xyc bcc\nc
+p: (?<=ab+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:ab+))c
+i: aabbc abc xyc bcc\nc
+p: (?<=\b+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?=a)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:[ab]c?)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?>a+))c
+i: aabbc abc xyc bcc\nc
+p: (?<=a++)c
+i: aabbc abc xyc bcc\nc
+p: (?<=a+?)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a)*)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:x|y)*)c
+i: aabbc abc xyc bcc\nc
+p: (?<=\R+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=\R)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:\R)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=\Qab\E+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:\Qab\E)+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=[a-z]{2,})c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:[a-z]){2,})c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a{2})+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=a{2}+)c
+i: aabbc abc xyc bcc\nc
+p: (?<=(?:a{2}){2})c
+i: aabbc abc xyc bcc\nc
 
 ## fuzz: character classes
 p: [c]

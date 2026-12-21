@@ -18,6 +18,10 @@ const MAX_MATCHES: usize = 50;
 const UTF16_POSITION: &str =
     "Java can stop in the middle of a UTF-16 surrogate pair, which has no UTF-8 offset";
 const UNSUPPORTED: &str = "not supported yet, and rejected with an error";
+const LOOKBEHIND_ALTERNATION: &str = "in a lookbehind, Java never matches an alternative with an \
+     unbounded repeat after other characters, like `bc+` in `(?<=a|bc+)`";
+const ATOMIC_CAPTURES: &str = "Java keeps the groups set in an atomic group or possessive repeat \
+     after backtracking past it";
 const TRAILING_INTERSECTION: &str =
     "a trailing `&&]` after a nested class drops part of the class in Java (or throws)";
 
@@ -44,6 +48,12 @@ const KNOWN_DIFFERENCES: &[(&str, Option<&str>, &str)] = &[
         r"[][a-c]&\w&&]",
         Some("abcd-&[]^1x _"),
         TRAILING_INTERSECTION,
+    ),
+    ("(?>(a))b|a", Some("ac"), ATOMIC_CAPTURES),
+    (
+        "(?<=a|bc+)c",
+        Some("aabbc abc xyc bcc\\nc"),
+        LOOKBEHIND_ALTERNATION,
     ),
 ];
 

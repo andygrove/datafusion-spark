@@ -45,6 +45,9 @@
 //!   [`Error::Unsupported`].
 //! - Matching gives up with [`Error::Engine`] after fancy-regex's backtracking limit, where
 //!   Java keeps going.
+//! - A few JDK quirks are not reproduced. Java keeps the groups set in an atomic group or a
+//!   possessive repeat after backtracking past it, and never matches some alternatives with
+//!   an unbounded repeat in a lookbehind. `tests/java.rs` lists them all.
 //!
 //! [fancy-regex]: https://docs.rs/fancy-regex
 

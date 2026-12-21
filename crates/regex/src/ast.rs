@@ -63,8 +63,8 @@ pub(crate) enum Assertion {
     EndText,
     /// `\G`.
     PreviousMatchEnd,
-    /// `^` with the `m` flag: at the start of the text, or after a line terminator that is
-    /// not at the end of the text.
+    /// `^` with the `m` flag: at the start of the text, or after a line terminator, but not
+    /// at the end of the text.
     StartLine { unix_lines: bool },
     /// `$` with the `m` flag: at the end of the text, or before a line terminator.
     EndLine { unix_lines: bool },
@@ -85,6 +85,33 @@ impl Node {
             }
             Node::Group { node, .. } | Node::Atomic(node) => node.is_zero_width(),
             _ => false,
+        }
+    }
+
+    /// Whether the node is one character or class, possibly in groups.
+    pub(crate) fn is_single_char(&self) -> bool {
+        match self {
+            Node::Char(_) | Node::Class(_) => true,
+            Node::Group { node, .. } => node.is_single_char(),
+            _ => false,
+        }
+    }
+
+    /// How many copies of its innermost part the regex crate would make for the node, from
+    /// the counts of nested repeats.
+    fn expansion(&self) -> usize {
+        match self {
+            Node::Repeat { node, lo, hi, .. } => {
+                let count = if *hi == usize::MAX { *lo } else { *hi };
+                count.max(1).saturating_mul(node.expansion())
+            }
+            Node::Concat(nodes) | Node::Alt(nodes) => {
+                nodes.iter().map(Node::expansion).max().unwrap_or(1)
+            }
+            Node::Group { node, .. } | Node::Atomic(node) | Node::Look(_, node) => {
+                node.expansion()
+            }
+            _ => 1,
         }
     }
 
@@ -169,12 +196,11 @@ impl Node {
                 out.push_str("(?:");
                 node.translate(out);
                 // An empty lookahead changes nothing, but makes fancy-regex run the repeat on
-                // its VM instead of the regex crate. That is needed for large counts, and
-                // for a loop whose body can match empty and captures: Java ends such a loop
-                // with an iteration that matches empty, and keeps what it captured, which
-                // the regex crate never does.
-                let large = *lo > MAX_DELEGATED_REPEAT
-                    || (*hi != usize::MAX && *hi > MAX_DELEGATED_REPEAT);
+                // its VM instead of the regex crate. That is needed for large counts, also
+                // from nested repeats, and for a loop whose body can match empty and
+                // captures: Java ends such a loop with an iteration that matches empty, and
+                // keeps what it captured, which the regex crate never does.
+                let large = self.expansion() > MAX_DELEGATED_REPEAT;
                 let empty_iteration =
                     *hi == usize::MAX && node.can_match_empty() && node.has_group();
                 if large || empty_iteration {
@@ -224,11 +250,12 @@ impl Assertion {
             Assertion::StartText => r"\A".to_string(),
             Assertion::EndText => r"\z".to_string(),
             Assertion::PreviousMatchEnd => r"\G".to_string(),
+            // never at the end of the text, even when it is empty
             Assertion::StartLine { unix_lines: true } => {
-                r"(?:\A|(?<=\n)(?!\z))".to_string()
+                r"(?!\z)(?:\A|(?<=\n))".to_string()
             }
             Assertion::StartLine { unix_lines: false } => {
-                format!(r"(?:\A|(?<={LINE_TERMINATOR})(?!\z){NOT_IN_CRLF})")
+                format!(r"(?!\z)(?:\A|(?<={LINE_TERMINATOR}){NOT_IN_CRLF})")
             }
             Assertion::EndLine { unix_lines: true } => r"(?=\n|\z)".to_string(),
             Assertion::EndLine { unix_lines: false } => {

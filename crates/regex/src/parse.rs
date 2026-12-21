@@ -235,9 +235,10 @@ impl Parser<'_> {
     }
 
     fn parse_piece(&mut self, ix: usize, depth: usize) -> Result<(usize, Node)> {
+        let quoted = self.re[ix..].starts_with("\\Q");
         let (ix, atom) = self.parse_atom(ix, depth)?;
         // `\Q...\E` is a sequence of literals, and a quantifier only applies to the last one
-        if let Node::Concat(mut parts) = atom {
+        if quoted && let Node::Concat(mut parts) = atom {
             let last = parts.pop().unwrap_or(Node::Empty);
             let (ix, last) = self.parse_quantifier(ix, last)?;
             parts.push(last);
@@ -293,6 +294,18 @@ impl Parser<'_> {
                 }
                 _ => break,
             }
+        }
+        // In a lookbehind, Java only allows an unbounded repeat of a single character, or of
+        // something zero-width.
+        if self.lookbehind_depth > 0
+            && hi == usize::MAX
+            && !atom.is_single_char()
+            && !atom.is_zero_width()
+        {
+            return Err(error(
+                ix,
+                "Look-behind group does not have an obvious maximum length",
+            ));
         }
         let node = if atom.is_zero_width() {
             // A zero-width expression matches the same however often it is repeated.
@@ -565,7 +578,10 @@ impl Parser<'_> {
             '1'..='9' => return self.parse_backref(ix + 1),
             'k' => return self.parse_named_backref(ix),
             'b' | 'B' => {
-                if self.byte(after) == Some(b'{') {
+                // `\b{2}` is a repeated `\b`, while `\b{g}` is a grapheme cluster boundary
+                if self.byte(after) == Some(b'{')
+                    && !self.byte(after + 1).is_some_and(|b| b.is_ascii_digit())
+                {
                     return Err(unsupported("grapheme cluster boundaries \\b{g}"));
                 }
                 return assertion(Assertion::WordBoundary {
