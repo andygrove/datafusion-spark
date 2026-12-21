@@ -397,6 +397,10 @@ impl Planner {
                 let plan = self.table_function(f).await?;
                 self.leaf(plan)
             }
+            RelType::Catalog(c) => {
+                let plan = self.catalog(c).await?;
+                self.leaf(plan)
+            }
             RelType::WithRelations(w) => {
                 for r in &w.references {
                     if let Some(id) = r.common.as_ref().and_then(|c| c.plan_id) {

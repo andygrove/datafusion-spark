@@ -28,6 +28,7 @@
 //! [Apache DataFusion]: https://datafusion.apache.org
 //! [`SessionContext`]: datafusion::prelude::SessionContext
 
+mod catalog;
 mod config;
 mod ddl;
 mod error;

@@ -383,6 +383,12 @@ async fn sql_set_changes_the_settings_clients_read() {
     assert_eq!(config(&mut client, ansi()).await, expected);
 }
 
+fn catalog(cat_type: catalog::CatType) -> Relation {
+    rel(RelType::Catalog(Catalog {
+        cat_type: Some(cat_type),
+    }))
+}
+
 #[tokio::test]
 async fn names_and_types_local_rows_by_their_schema() {
     use datafusion::arrow::array::{Int64Array, StringArray};
@@ -455,6 +461,77 @@ async fn parses_ddl_schemas() {
         .map(|f| (f.name.clone(), f.nullable))
         .collect();
     assert_eq!(fields, vec![("a".into(), true), ("b".into(), false)]);
+}
+
+#[tokio::test]
+async fn lists_and_drops_temporary_views() {
+    use catalog::CatType;
+    let mut client = client().await;
+    // spark.sql sends a command, which runs DDL eagerly.
+    let request = ExecutePlanRequest {
+        session_id: SESSION.into(),
+        plan: Some(Plan {
+            op_type: Some(plan::OpType::Command(Command {
+                command_type: Some(command::CommandType::SqlCommand(SqlCommand {
+                    input: Some(sql("CREATE VIEW v AS SELECT 1 AS x")),
+                    ..Default::default()
+                })),
+            })),
+        }),
+        ..Default::default()
+    };
+    let mut stream = client.execute_plan(request).await.unwrap().into_inner();
+    while stream.message().await.unwrap().is_some() {}
+    let current = execute(
+        &mut client,
+        catalog(CatType::CurrentDatabase(CurrentDatabase {})),
+    )
+    .await
+    .unwrap();
+    assert!(
+        pretty(&current).contains("| default "),
+        "{}",
+        pretty(&current)
+    );
+    let tables = execute(
+        &mut client,
+        catalog(CatType::ListTables(ListTables {
+            db_name: None,
+            pattern: Some("v*".into()),
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pretty(&tables),
+        [
+            "+------+---------+-----------+-------------+-----------+-------------+",
+            "| name | catalog | namespace | description | tableType | isTemporary |",
+            "+------+---------+-----------+-------------+-----------+-------------+",
+            "| v    |         | []        |             | TEMPORARY | true        |",
+            "+------+---------+-----------+-------------+-----------+-------------+",
+        ]
+        .join("\n")
+    );
+    let dropped = execute(
+        &mut client,
+        catalog(CatType::DropTempView(DropTempView {
+            view_name: "v".into(),
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(pretty(&dropped).contains("| true "), "{}", pretty(&dropped));
+    let exists = execute(
+        &mut client,
+        catalog(CatType::TableExists(TableExists {
+            table_name: "v".into(),
+            db_name: None,
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(pretty(&exists).contains("| false "), "{}", pretty(&exists));
 }
 
 fn project(input: Relation, expressions: Vec<Expression>) -> Relation {
