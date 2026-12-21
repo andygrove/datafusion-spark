@@ -1211,6 +1211,59 @@ i: aabbc abc xyc bcc\nc
 p: (?<=(?:a{2}){2})c
 i: aabbc abc xyc bcc\nc
 
+## review cases
+p: \p{L}{300}
+i: abc
+p: (?U)\w{300}
+i: abc
+p: (?:\p{L}{500}){2}
+i: abc
+p: a\Q\E*
+i: aaa
+p: ab\Q\E+
+i: abbb
+p: \Q\E*
+p: (?i)*
+p: a(?i)*
+p: a(?i)+b
+p: \b{x}
+p: \b{,2}
+p: (?x)\b{ 2}
+i: a b
+p: \B{g}
+p: (?x)a{ 2}
+p: (?x)a{2 }
+i: aaaa
+p: (?x)a{2 , 3 }
+i: aaaa
+p: (?x)a{2, }
+i: aaaa
+p: \b{ g}
+p: \b{1}a
+i: a
+p: a$
+i: a\r\n a\n a\r a\u{85}
+p: a+$
+i: aa\n
+p: \r$
+i: \r\n \r
+p: [^x]$
+i: a\r\n
+p: [ab]$
+i: b\u{2028}
+p: (?:a|b\r)$
+i: b\r\n
+p: (?m)a$
+i: a\r\nb
+p: (?m)\r$
+i: \r\nb
+p: (?d)a$
+i: a\n
+p: \bcafé\b
+i: un café noir
+p: \Bé
+i: café
+
 ## fuzz: character classes
 p: [c]
 i: abcd-&[]^1x _

@@ -33,10 +33,18 @@ impl CharSet {
     }
 
     pub(crate) fn from_table(table: &[(u32, u32)]) -> Self {
-        let mut set = CharSet::new();
-        for &(lo, hi) in table {
-            set.add_range(lo, hi);
-        }
+        let mut set = CharSet {
+            ranges: table.to_vec(),
+        };
+        set.normalize();
+        set
+    }
+
+    pub(crate) fn from_chars(chars: impl IntoIterator<Item = char>) -> Self {
+        let mut set = CharSet {
+            ranges: chars.into_iter().map(|c| (c as u32, c as u32)).collect(),
+        };
+        set.normalize();
         set
     }
 
@@ -115,18 +123,17 @@ impl CharSet {
         }
     }
 
+    pub(crate) fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub(crate) fn contains(&self, c: char) -> bool {
+        self.ranges_contain(c as u32)
+    }
+
     fn ranges_contain(&self, c: u32) -> bool {
-        self.ranges
-            .binary_search_by(|&(lo, hi)| {
-                if hi < c {
-                    std::cmp::Ordering::Less
-                } else if lo > c {
-                    std::cmp::Ordering::Greater
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .is_ok()
+        let i = self.ranges.partition_point(|&(_, hi)| hi < c);
+        self.ranges.get(i).is_some_and(|&(lo, _)| lo <= c)
     }
 
     fn normalize(&mut self) {

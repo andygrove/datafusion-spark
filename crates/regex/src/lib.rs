@@ -44,7 +44,9 @@
 //! - `\X`, `\b{g}`, `\N{...}` and the `CANON_EQ` flag `(?c)` are not supported, and give
 //!   [`Error::Unsupported`].
 //! - Matching gives up with [`Error::Engine`] after fancy-regex's backtracking limit, where
-//!   Java keeps going.
+//!   Java keeps going. A pattern with `\b` finishes compiling the first time it is used on
+//!   text with combining marks or other unusual characters, and can return [`Error::Engine`]
+//!   then.
 //! - A few JDK quirks are not reproduced. Java keeps the groups set in an atomic group or a
 //!   possessive repeat after backtracking past it, and never matches some alternatives with
 //!   an unbounded repeat in a lookbehind. `tests/java.rs` lists them all.
@@ -61,7 +63,7 @@ mod tables;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use parse::BackrefCase;
 
@@ -96,19 +98,33 @@ fn engine_error(e: fancy_regex::Error) -> Error {
 }
 
 /// A compiled regular expression with Java's syntax and behavior.
+///
+/// Cloning is cheap, as clones share the compiled pattern.
 #[derive(Clone)]
 pub struct JavaRegex {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     pattern: String,
-    regex: fancy_regex::Regex,
     groups: usize,
     group_names: HashMap<String, usize>,
+    backref_fold: Option<fn(char) -> char>,
+    /// The translated pattern, for any text.
+    translated: String,
+    /// The compiled `translated`. A pattern with `\b` compiles it on first use, as Java's
+    /// `\b` translates to large lookarounds.
+    regex: OnceLock<Result<fancy_regex::Regex, Error>>,
+    /// For a pattern with `\b`, a cheaper version for most text, see
+    /// [`ast::word_boundary_is_simple`].
+    simple: Option<fancy_regex::Regex>,
 }
 
 impl fmt::Debug for JavaRegex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JavaRegex")
-            .field("pattern", &self.pattern)
-            .field("translated", &self.regex.as_str())
+            .field("pattern", &self.inner.pattern)
+            .field("translated", &self.inner.translated)
             .finish()
     }
 }
@@ -117,41 +133,67 @@ impl JavaRegex {
     /// Compiles a pattern the way `java.util.regex.Pattern.compile(pattern)` does.
     pub fn new(pattern: &str) -> Result<Self, Error> {
         let parsed = parse::parse(pattern)?;
-        let mut translated = String::new();
-        parsed.node.translate(&mut translated);
-        let regex = fancy_regex::RegexBuilder::new(&translated)
-            .backref_fold(parsed.backref_case.map(|case| match case {
-                BackrefCase::Ascii => ascii_fold as fn(char) -> char,
-                BackrefCase::Unicode => unicode_fold,
-            }))
-            .build()
-            .map_err(engine_error)?;
+        let backref_fold = parsed.backref_case.map(|case| match case {
+            BackrefCase::Ascii => ascii_fold as fn(char) -> char,
+            BackrefCase::Unicode => unicode_fold,
+        });
+        let translate = |simple| {
+            let mut out = String::new();
+            parsed.node.translate(&mut out, simple);
+            out
+        };
+        let translated = translate(false);
+        let regex = OnceLock::new();
+        let simple = if parsed.node.has_word_boundary() {
+            Some(compile(&translate(true), backref_fold)?)
+        } else {
+            let _ = regex.set(Ok(compile(&translated, backref_fold)?));
+            None
+        };
         Ok(JavaRegex {
-            pattern: pattern.to_string(),
-            regex,
-            groups: parsed.groups,
-            group_names: parsed.group_names,
+            inner: Arc::new(Inner {
+                pattern: pattern.to_string(),
+                groups: parsed.groups,
+                group_names: parsed.group_names,
+                backref_fold,
+                translated,
+                regex,
+                simple,
+            }),
         })
     }
 
     /// The pattern this was compiled from.
     pub fn as_str(&self) -> &str {
-        &self.pattern
+        &self.inner.pattern
     }
 
     /// The number of capturing groups, like `Matcher.groupCount()`.
     pub fn group_count(&self) -> usize {
-        self.groups
+        self.inner.groups
     }
 
     /// The number of the group with the given name.
     pub fn group_index(&self, name: &str) -> Option<usize> {
-        self.group_names.get(name).copied()
+        self.inner.group_names.get(name).copied()
     }
 
     /// Whether the pattern matches anywhere in `text`, like `Matcher.find()`.
     pub fn is_match(&self, text: &str) -> Result<bool, Error> {
-        self.regex.is_match(text).map_err(engine_error)
+        self.regex_for(text)?.is_match(text).map_err(engine_error)
+    }
+
+    /// The span of the first match at or after byte offset `start`, like
+    /// `Matcher.find(start)`. This is cheaper than [`captures_at`](Self::captures_at) when
+    /// the groups aren't needed.
+    ///
+    /// `start` must be at most `text.len()` and on a character boundary.
+    pub fn find_at(
+        &self,
+        text: &str,
+        start: usize,
+    ) -> Result<Option<Range<usize>>, Error> {
+        find_at(self.regex_for(text)?, text, start)
     }
 
     /// The first match at or after byte offset `start`, like `Matcher.find(start)`. The text
@@ -163,29 +205,70 @@ impl JavaRegex {
         text: &str,
         start: usize,
     ) -> Result<Option<Captures>, Error> {
-        let Some(captures) = self
-            .regex
-            .captures_from_pos(text, start)
-            .map_err(engine_error)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Captures {
-            spans: (0..=self.groups)
-                .map(|i| captures.get(i).map(|m| m.range()))
-                .collect(),
-        }))
+        captures_at(self.regex_for(text)?, self.inner.groups, text, start)
     }
 
-    /// The successive matches in `text`, like repeated calls to `Matcher.find()`. Each search
-    /// starts where the previous match ended, or one character later after an empty match.
+    /// The spans of successive matches in `text`, like repeated calls to `Matcher.find()`.
+    /// Each search starts where the previous match ended, or one character later after an
+    /// empty match.
+    pub fn find_iter<'r, 't>(&'r self, text: &'t str) -> FindIter<'r, 't> {
+        FindIter(Searches::new(self, text))
+    }
+
+    /// The successive matches in `text`, like [`find_iter`](Self::find_iter) but with the
+    /// groups.
     pub fn captures_iter<'r, 't>(&'r self, text: &'t str) -> CapturesIter<'r, 't> {
-        CapturesIter {
-            regex: self,
-            text,
-            next: Some(0),
+        CapturesIter(Searches::new(self, text))
+    }
+
+    /// The compiled pattern to search `text` with.
+    fn regex_for(&self, text: &str) -> Result<&fancy_regex::Regex, Error> {
+        let inner = &*self.inner;
+        match &inner.simple {
+            Some(simple) if ast::word_boundary_is_simple(text) => Ok(simple),
+            _ => inner
+                .regex
+                .get_or_init(|| compile(&inner.translated, inner.backref_fold))
+                .as_ref()
+                .map_err(Clone::clone),
         }
     }
+}
+
+fn compile(
+    pattern: &str,
+    backref_fold: Option<fn(char) -> char>,
+) -> Result<fancy_regex::Regex, Error> {
+    fancy_regex::RegexBuilder::new(pattern)
+        .backref_fold(backref_fold)
+        .build()
+        .map_err(engine_error)
+}
+
+fn find_at(
+    regex: &fancy_regex::Regex,
+    text: &str,
+    start: usize,
+) -> Result<Option<Range<usize>>, Error> {
+    let found = regex.find_from_pos(text, start).map_err(engine_error)?;
+    Ok(found.map(|m| m.range()))
+}
+
+fn captures_at(
+    regex: &fancy_regex::Regex,
+    groups: usize,
+    text: &str,
+    start: usize,
+) -> Result<Option<Captures>, Error> {
+    let Some(captures) = regex.captures_from_pos(text, start).map_err(engine_error)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Captures {
+        spans: (0..=groups)
+            .map(|i| captures.get(i).map(|m| m.range()))
+            .collect(),
+    }))
 }
 
 /// The spans of a match and its groups, as byte offsets.
@@ -212,42 +295,86 @@ impl Captures {
     }
 }
 
-/// An iterator over successive matches, see [`JavaRegex::captures_iter`].
+/// Successive searches the way `Matcher.find()` does them.
 #[derive(Debug)]
-pub struct CapturesIter<'r, 't> {
-    regex: &'r JavaRegex,
+struct Searches<'r, 't> {
+    /// The compiled pattern for the text, picked once for all the searches.
+    regex: Result<&'r fancy_regex::Regex, Error>,
+    groups: usize,
     text: &'t str,
-    /// Where the next search starts, or `None` when the iterator is done.
+    /// Where the next search starts, or `None` when the searches are done.
     next: Option<usize>,
 }
+
+impl<'r, 't> Searches<'r, 't> {
+    fn new(regex: &'r JavaRegex, text: &'t str) -> Self {
+        Searches {
+            regex: regex.regex_for(text),
+            groups: regex.inner.groups,
+            text,
+            next: Some(0),
+        }
+    }
+
+    /// Runs the next search, and moves past the match it returns.
+    fn next<T>(
+        &mut self,
+        search: impl FnOnce(
+            &fancy_regex::Regex,
+            usize,
+            &str,
+            usize,
+        ) -> Result<Option<T>, Error>,
+        span: impl FnOnce(&T) -> Range<usize>,
+    ) -> Option<Result<T, Error>> {
+        let start = self.next.take()?;
+        let regex = match &self.regex {
+            Ok(regex) => *regex,
+            Err(e) => return Some(Err(e.clone())),
+        };
+        let found = match search(regex, self.groups, self.text, start) {
+            Ok(found) => found?,
+            Err(e) => return Some(Err(e)),
+        };
+        let m = span(&found);
+        self.next = if m.is_empty() {
+            self.text[m.end..]
+                .chars()
+                .next()
+                .map(|c| m.end + c.len_utf8())
+        } else {
+            Some(m.end)
+        };
+        Some(Ok(found))
+    }
+}
+
+/// An iterator over the spans of successive matches, see [`JavaRegex::find_iter`].
+#[derive(Debug)]
+pub struct FindIter<'r, 't>(Searches<'r, 't>);
+
+impl Iterator for FindIter<'_, '_> {
+    type Item = Result<Range<usize>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next(
+            |regex, _, text, start| find_at(regex, text, start),
+            Range::clone,
+        )
+    }
+}
+
+/// An iterator over successive matches with their groups, see
+/// [`JavaRegex::captures_iter`].
+#[derive(Debug)]
+pub struct CapturesIter<'r, 't>(Searches<'r, 't>);
 
 impl Iterator for CapturesIter<'_, '_> {
     type Item = Result<Captures, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let start = self.next?;
-        match self.regex.captures_at(self.text, start) {
-            Ok(Some(captures)) => {
-                let m = captures.get(0).expect("group 0 is always set");
-                self.next = if m.is_empty() {
-                    self.text[m.end..]
-                        .chars()
-                        .next()
-                        .map(|c| m.end + c.len_utf8())
-                } else {
-                    Some(m.end)
-                };
-                Some(Ok(captures))
-            }
-            Ok(None) => {
-                self.next = None;
-                None
-            }
-            Err(e) => {
-                self.next = None;
-                Some(Err(e))
-            }
-        }
+        self.0
+            .next(captures_at, |c| c.get(0).expect("group 0 is always set"))
     }
 }
 
@@ -333,6 +460,18 @@ mod tests {
             JavaRegex::new(r"\X").unwrap_err(),
             Error::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn find_iter() {
+        let re = JavaRegex::new(r"\b\w+\b").unwrap();
+        let words = |text: &str| -> Vec<Range<usize>> {
+            re.find_iter(text).map(Result::unwrap).collect()
+        };
+        assert_eq!(words("ab cd"), [0..2, 3..5]);
+        // `\w` is ASCII-only, but `\b` counts é as a word character, so there is no
+        // boundary after "caf"
+        assert_eq!(words("café x y"), [6..7, 8..9]);
     }
 
     #[test]

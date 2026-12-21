@@ -1808,6 +1808,88 @@ o: NONE
 p: (?<=(?:a{2}){2})c
 i: aabbc abc xyc bcc\nc
 o: NONE
+## review cases
+p: \p{L}{300}
+i: abc
+o: NONE
+p: (?U)\w{300}
+i: abc
+o: NONE
+p: (?:\p{L}{500}){2}
+i: abc
+o: NONE
+p: a\Q\E*
+i: aaa
+o: 0-3 3-3
+p: ab\Q\E+
+i: abbb
+o: 0-4
+p: \Q\E*
+e: Dangling meta character '*'
+p: (?i)*
+e: Dangling meta character '*'
+p: a(?i)*
+e: Dangling meta character '*'
+p: a(?i)+b
+e: Dangling meta character '+'
+p: \b{x}
+e: Illegal repetition
+p: \b{,2}
+e: Illegal repetition
+p: (?x)\b{ 2}
+e: Illegal repetition
+i: a b
+p: \B{g}
+e: Illegal repetition
+p: (?x)a{ 2}
+e: Illegal repetition
+p: (?x)a{2 }
+i: aaaa
+o: 0-2 2-4
+p: (?x)a{2 , 3 }
+i: aaaa
+o: 0-3
+p: (?x)a{2, }
+i: aaaa
+o: 0-4
+p: \b{ g}
+e: Illegal repetition
+p: \b{1}a
+i: a
+o: 0-1
+p: a$
+i: a\r\n a\n a\r a\u{85}
+o: 10-11
+p: a+$
+i: aa\n
+o: 0-2
+p: \r$
+i: \r\n \r
+o: 3-4
+p: [^x]$
+i: a\r\n
+o: 0-1 2-3
+p: [ab]$
+i: b\u{2028}
+o: 0-1
+p: (?:a|b\r)$
+i: b\r\n
+o: NONE
+p: (?m)a$
+i: a\r\nb
+o: 0-1
+p: (?m)\r$
+i: \r\nb
+o: NONE
+p: (?d)a$
+i: a\n
+o: 0-1
+p: \bcafé\b
+i: un café noir
+o: 3-7
+p: \Bé
+i: café
+o: 3-4
 ## fuzz: character classes
 p: [c]
 i: abcd-&[]^1x _

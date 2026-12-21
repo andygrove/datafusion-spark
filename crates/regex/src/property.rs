@@ -52,15 +52,17 @@ fn unprefixed(name: &str, unicode: bool) -> Option<CharSet> {
 }
 
 fn script(name: &str) -> Option<CharSet> {
-    let upper: String = name.to_ascii_uppercase();
-    let script = find(tables::SCRIPT_NAMES, &upper)?;
-    find(tables::SCRIPTS, script).map(CharSet::from_table)
+    named(tables::SCRIPT_NAMES, tables::SCRIPTS, name)
 }
 
 fn block(name: &str) -> Option<CharSet> {
-    let upper: String = name.to_ascii_uppercase();
-    let block = find(tables::BLOCK_NAMES, &upper)?;
-    find(tables::BLOCKS, block).map(CharSet::from_table)
+    named(tables::BLOCK_NAMES, tables::BLOCKS, name)
+}
+
+/// Looks up a script or block, whose names Java accepts in any case.
+fn named(names: &[(&str, &str)], sets: &[(&str, Ranges)], name: &str) -> Option<CharSet> {
+    let canonical = find(names, &name.to_ascii_uppercase())?;
+    find(sets, canonical).map(CharSet::from_table)
 }
 
 /// Looks up `name` in a table sorted by name.
@@ -71,40 +73,31 @@ fn find<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
         .map(|i| table[i].1)
 }
 
-fn posix(name: &str, unicode: bool) -> Option<&'static [(u32, u32)]> {
-    use tables::*;
-    Some(match (name, unicode) {
-        ("Lower", false) => POSIX_LOWER,
-        ("Upper", false) => POSIX_UPPER,
-        ("ASCII", false) => POSIX_ASCII,
-        ("Alpha", false) => POSIX_ALPHA,
-        ("Digit", false) => POSIX_DIGIT,
-        ("Alnum", false) => POSIX_ALNUM,
-        ("Punct", false) => POSIX_PUNCT,
-        ("Graph", false) => POSIX_GRAPH,
-        ("Print", false) => POSIX_PRINT,
-        ("Blank", false) => POSIX_BLANK,
-        ("Cntrl", false) => POSIX_CNTRL,
-        ("XDigit", false) => POSIX_XDIGIT,
-        ("Space", false) => POSIX_SPACE,
-        ("Lower", true) => UNICODE_POSIX_LOWER,
-        ("Upper", true) => UNICODE_POSIX_UPPER,
-        ("ASCII", true) => UNICODE_POSIX_ASCII,
-        ("Alpha", true) => UNICODE_POSIX_ALPHA,
-        ("Digit", true) => UNICODE_POSIX_DIGIT,
-        ("Alnum", true) => UNICODE_POSIX_ALNUM,
-        ("Punct", true) => UNICODE_POSIX_PUNCT,
-        ("Graph", true) => UNICODE_POSIX_GRAPH,
-        ("Print", true) => UNICODE_POSIX_PRINT,
-        ("Blank", true) => UNICODE_POSIX_BLANK,
-        ("Cntrl", true) => UNICODE_POSIX_CNTRL,
-        ("XDigit", true) => UNICODE_POSIX_XDIGIT,
-        ("Space", true) => UNICODE_POSIX_SPACE,
-        _ => return None,
-    })
+type Ranges = &'static [(u32, u32)];
+
+/// The POSIX classes, with their sets without and with the `U` flag.
+const POSIX: &[(&str, Ranges, Ranges)] = &[
+    ("Lower", tables::POSIX_LOWER, tables::UNICODE_POSIX_LOWER),
+    ("Upper", tables::POSIX_UPPER, tables::UNICODE_POSIX_UPPER),
+    ("ASCII", tables::POSIX_ASCII, tables::UNICODE_POSIX_ASCII),
+    ("Alpha", tables::POSIX_ALPHA, tables::UNICODE_POSIX_ALPHA),
+    ("Digit", tables::POSIX_DIGIT, tables::UNICODE_POSIX_DIGIT),
+    ("Alnum", tables::POSIX_ALNUM, tables::UNICODE_POSIX_ALNUM),
+    ("Punct", tables::POSIX_PUNCT, tables::UNICODE_POSIX_PUNCT),
+    ("Graph", tables::POSIX_GRAPH, tables::UNICODE_POSIX_GRAPH),
+    ("Print", tables::POSIX_PRINT, tables::UNICODE_POSIX_PRINT),
+    ("Blank", tables::POSIX_BLANK, tables::UNICODE_POSIX_BLANK),
+    ("Cntrl", tables::POSIX_CNTRL, tables::UNICODE_POSIX_CNTRL),
+    ("XDigit", tables::POSIX_XDIGIT, tables::UNICODE_POSIX_XDIGIT),
+    ("Space", tables::POSIX_SPACE, tables::UNICODE_POSIX_SPACE),
+];
+
+fn posix(name: &str, unicode: bool) -> Option<Ranges> {
+    let &(_, ascii, with_u) = POSIX.iter().find(|(n, ..)| *n == name)?;
+    Some(if unicode { with_u } else { ascii })
 }
 
-fn java(name: &str) -> Option<&'static [(u32, u32)]> {
+fn java(name: &str) -> Option<Ranges> {
     use tables::*;
     Some(match name {
         "javaLowerCase" => JAVA_LOWER_CASE,

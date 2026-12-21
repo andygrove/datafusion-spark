@@ -2234,6 +2234,7 @@ name = "datafusion-spark-regex"
 version = "56.1.0"
 dependencies = [
  "fancy-regex",
+ "regex-syntax",
 ]
 
 [[package]]

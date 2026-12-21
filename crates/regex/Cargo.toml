@@ -24,3 +24,4 @@ name = "datafusion_spark_regex"
 
 [dependencies]
 fancy-regex = "0.22"
+regex-syntax = "0.8"
