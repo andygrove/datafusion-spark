@@ -2265,11 +2265,20 @@ dependencies = [
 name = "datafusion-spark-connect"
 version = "56.1.0"
 dependencies = [
+ "datafusion",
+ "datafusion-spark 56.1.0",
+ "datafusion-spark-sql",
+ "futures",
+ "log",
  "prost",
  "prost-types",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "uuid",
 ]
 
 [[package]]
