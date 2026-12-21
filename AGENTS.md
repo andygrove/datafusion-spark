@@ -14,6 +14,8 @@ DataFusion expressions that emulate Apache Spark's behavior.
 - `crates/docgen` – generates the `docs/functions` reference from `#[user_doc]` (run `dev/update_function_docs.sh`)
 - `crates/cli` – `datafusion-spark-cli`, a SQL shell for trying the functions (not a default
   workspace member, so build it with `-p datafusion-spark-cli`)
+- `crates/connect` – `datafusion-spark-connect`, a Spark Connect server (not a default workspace
+  member, because building it needs `protoc`; test it with `cargo test -p datafusion-spark-connect`)
 
 Before opening a PR, run `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`,
 `cargo test -p datafusion-spark`, `cargo test -p datafusion-spark-sql --all-features` and
