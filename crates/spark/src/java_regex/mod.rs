@@ -2,15 +2,12 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-#![doc(
-    html_logo_url = "https://raw.githubusercontent.com/apache/datafusion/19fe44cf2f30cbdd63d4a4f52c74055163c6cc38/docs/logos/standalone_logo/logo_original.svg",
-    html_favicon_url = "https://raw.githubusercontent.com/apache/datafusion/19fe44cf2f30cbdd63d4a4f52c74055163c6cc38/docs/logos/standalone_logo/logo_original.svg"
-)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
-
 //! Regular expressions with the syntax and behavior of Java's `java.util.regex` on JDK 17,
 //! which Apache Spark uses for `rlike`, `regexp_replace`, `split` and the other regex
 //! functions.
+//!
+//! The module is public only so that the tests and benchmarks in this repository can use it.
+//! It is not part of the supported API, and may change in any release.
 //!
 //! A [`JavaRegex`] parses the pattern with Java's rules, and translates it into an
 //! equivalent pattern for [fancy-regex], which runs it. The translation spells out where
@@ -26,10 +23,10 @@
 //! - Character properties and classes as defined by JDK 17, which uses Unicode 13.
 //!
 //! The rules were found by testing JDK 17 as a black box, not from its source code, and
-//! `tests/java` compares this crate with the JVM on a corpus of patterns.
+//! `tests/java_regex.rs` compares this module with the JVM on a corpus of patterns.
 //!
 //! ```
-//! use datafusion_spark_regex::JavaRegex;
+//! use datafusion_spark::java_regex::JavaRegex;
 //!
 //! let re = JavaRegex::new(r"(?i)\QA.B\E\d+$").unwrap();
 //! assert!(re.is_match("xa.b12\n").unwrap());
@@ -49,7 +46,7 @@
 //!   then.
 //! - A few JDK quirks are not reproduced. Java keeps the groups set in an atomic group or a
 //!   possessive repeat after backtracking past it, and never matches some alternatives with
-//!   an unbounded repeat in a lookbehind. `tests/java.rs` lists them all.
+//!   an unbounded repeat in a lookbehind. `tests/java_regex.rs` lists them all.
 //!
 //! [fancy-regex]: https://docs.rs/fancy-regex
 
@@ -73,7 +70,7 @@ pub enum Error {
     /// Java rejects the pattern. `description` follows Java's description of the error where
     /// it is known, and `index` is the byte offset in the pattern.
     Syntax { description: String, index: usize },
-    /// Java accepts the pattern, but it uses a feature that this crate doesn't support.
+    /// Java accepts the pattern, but it uses a feature that isn't supported here.
     Unsupported(String),
     /// The regex engine failed, for example because matching needed too much backtracking.
     Engine(String),

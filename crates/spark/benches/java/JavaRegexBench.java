@@ -3,10 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 // Runs the patterns of benches/java_regex.rs on the same rows with java.util.regex, to compare
-// with `cargo bench -p datafusion-spark-regex`. Each time is the best of several runs over all
+// with `cargo bench -p datafusion-spark --bench java_regex`. Each time is the best of several runs over all
 // rows, after warming up the JIT.
 //
-// Usage: java crates/regex/benches/java/Bench.java
+// Usage: java crates/spark/benches/java/JavaRegexBench.java
 
 import java.util.ArrayList;
 import java.util.List;
@@ -14,7 +14,7 @@ import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-public class Bench {
+public class JavaRegexBench {
     private static final int ROWS = 20_000;
 
     private static final String[][] PATTERNS = {

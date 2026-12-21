@@ -12,8 +12,8 @@
 use std::fmt::Write;
 use std::sync::LazyLock;
 
-use crate::charset::CharSet;
-use crate::tables;
+use crate::java_regex::charset::CharSet;
+use crate::java_regex::tables;
 
 /// Repeats whose translation would be larger than this, counting characters and class
 /// ranges, run on fancy-regex's backtracking VM, which counts repetitions, instead of the
@@ -359,7 +359,7 @@ static UNICODE_WORD_BOUNDARY: LazyLock<WordBoundary> = LazyLock::new(|| {
 // it, skipping other marks, but only a letter or digit counts there. Java looks back in
 // UTF-16 code units, so a mark after a supplementary character sees a surrogate, as does a
 // supplementary mark that is looked at from its right, and neither is a word character
-// then. tests/java/oracle/Tables.java checks this model against the JVM.
+// then. tests/java_regex/oracle/Tables.java checks this model against the JVM.
 static WORD_BOUNDARY: LazyLock<WordBoundary> = LazyLock::new(|| {
     let marks = CharSet::from_table(tables::NON_SPACING_MARK);
     let mut bmp = CharSet::from_range(0, 0xFFFF);

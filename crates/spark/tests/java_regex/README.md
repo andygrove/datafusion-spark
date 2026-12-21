@@ -13,7 +13,7 @@ These tests compare `JavaRegex` with Java's `java.util.regex` engine.
   version we target. Don't edit it by hand.
 - `oracle/Oracle.java` produces the expected files. It uses only the public `Pattern`/`Matcher`
   API.
-- `../java.rs` runs the same cases through `JavaRegex`, iterating matches the way `Matcher.find()`
+- `../java_regex.rs` runs the same cases through `JavaRegex`, iterating matches the way `Matcher.find()`
   does, and reports every difference that is not in its list of known differences.
 
 ## Provenance
@@ -27,7 +27,7 @@ black-box runs of a JVM.
 After editing `cases.txt`:
 
 ```sh
-cd tests/java
+cd tests/java_regex
 "$(/usr/libexec/java_home -v 17)/bin/java" oracle/Oracle.java cases.txt expected-jdk17.txt
 ```
 
@@ -51,12 +51,12 @@ group that didn't participate.
 
 ## Tables
 
-`oracle/Tables.java` generates `src/tables.rs` the same way, by probing the JVM's `Pattern` and
-`Character` APIs, and checks the models in `src/ast.rs` against the JVM while it runs. It takes a
+`oracle/Tables.java` generates `src/java_regex/tables.rs` the same way, by probing the JVM's `Pattern` and
+`Character` APIs, and checks the models in `src/java_regex/ast.rs` against the JVM while it runs. It takes a
 list of Unicode block names as candidates for the names Java accepts, which Perl has for the
 Unicode version that JDK 17 uses:
 
 ```sh
 perl -MUnicode::UCD=charblocks -e 'print "$_\n" for keys %{charblocks()}' > /tmp/block-names.txt
-"$(/usr/libexec/java_home -v 17)/bin/java" tests/java/oracle/Tables.java src/tables.rs /tmp/block-names.txt
+"$(/usr/libexec/java_home -v 17)/bin/java" tests/java_regex/oracle/Tables.java src/java_regex/tables.rs /tmp/block-names.txt
 ```

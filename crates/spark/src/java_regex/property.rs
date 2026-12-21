@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Java's `\p{...}` property names. All sets come from JDK 17, see `tests/java/oracle`.
+//! Java's `\p{...}` property names. All sets come from JDK 17, see `tests/java_regex/oracle`.
 
-use crate::charset::CharSet;
-use crate::tables;
+use crate::java_regex::charset::CharSet;
+use crate::java_regex::tables;
 
 /// The set of characters for the property `name` in `\p{name}`, or `None` if Java doesn't
 /// know the name. `unicode` is whether the `U` flag is set, which changes the POSIX classes.

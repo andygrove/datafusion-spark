@@ -2195,11 +2195,13 @@ dependencies = [
  "datafusion-macros",
  "datafusion-physical-expr-common",
  "datafusion-session",
+ "fancy-regex",
  "libm",
  "log",
  "num-traits",
  "percent-encoding",
  "rand 0.9.5",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -2227,15 +2229,6 @@ version = "56.1.0"
 dependencies = [
  "datafusion-expr",
  "datafusion-spark 56.1.0",
-]
-
-[[package]]
-name = "datafusion-spark-regex"
-version = "56.1.0"
-dependencies = [
- "criterion",
- "fancy-regex",
- "regex-syntax",
 ]
 
 [[package]]

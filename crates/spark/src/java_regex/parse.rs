@@ -5,14 +5,14 @@
 //! Parser for Java's regex syntax.
 //!
 //! The rules here were found by testing JDK 17's `java.util.regex` as a black box, see
-//! `tests/java`. No JDK source code was consulted, as its license is incompatible.
+//! `tests/java_regex`. No JDK source code was consulted, as its license is incompatible.
 
 use std::collections::HashMap;
 
-use crate::Error;
-use crate::ast::{Assertion, Look, Node};
-use crate::charset::CharSet;
-use crate::{property, tables};
+use crate::java_regex::Error;
+use crate::java_regex::ast::{Assertion, Look, Node};
+use crate::java_regex::charset::CharSet;
+use crate::java_regex::{property, tables};
 
 type Result<T> = std::result::Result<T, Error>;
 

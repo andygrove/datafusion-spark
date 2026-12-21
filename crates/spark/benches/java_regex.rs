@@ -2,16 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Benchmarks common Spark regex patterns. `benches/java/Bench.java` runs the same patterns
+//! Benchmarks common Spark regex patterns with `java_regex`. `benches/java/JavaRegexBench.java`
+//! runs the same patterns
 //! on the same rows with `java.util.regex`, for comparison.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use datafusion_spark_regex::JavaRegex;
+use datafusion_spark::java_regex::JavaRegex;
 use std::hint::black_box;
 
 const ROWS: usize = 20_000;
 
-/// The patterns, with the names that `Bench.java` uses too.
+/// The patterns, with the names that `JavaRegexBench.java` uses too.
 const PATTERNS: &[(&str, &str)] = &[
     ("literal", "failed"),
     ("digits", r"\d+"),
@@ -25,7 +26,7 @@ const PATTERNS: &[(&str, &str)] = &[
     ("whitespace", r"\s+"),
 ];
 
-/// A small generator that `Bench.java` repeats exactly, so both see the same rows.
+/// A small generator that `JavaRegexBench.java` repeats exactly, so both see the same rows.
 struct Lcg(u64);
 
 impl Lcg {
