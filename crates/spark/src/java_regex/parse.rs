@@ -54,6 +54,8 @@ pub(crate) fn parse(re: &str) -> Result<Parsed> {
         groups: 0,
         group_names: HashMap::new(),
         backref_case: None,
+        unbounded_repeats: 0,
+        branches_and_repeats: 0,
     };
     let (ix, node) = p.parse_alt(0, 0)?;
     if ix < re.len() {
@@ -164,13 +166,18 @@ impl Lengths {
                 node,
                 lo,
                 hi,
+                greedy,
+                possessive,
                 of_group,
-                ..
             } => {
                 let count = i32::try_from(*hi).unwrap_or(i32::MAX);
                 let body = Lengths::of(node);
                 if node.is_single_char() && !of_group {
-                    self.add_length(count);
+                    // a lazy or possessive repeat checks for overflow like a group does
+                    let max = self.max.wrapping_add(count);
+                    self.valid &= (*greedy && !possessive) || max >= self.max;
+                    self.total = self.total.wrapping_add(count);
+                    self.max = max;
                 } else if (*lo, *hi) == (0, 1) {
                     self.valid &= body.valid;
                     if *of_group {
@@ -181,8 +188,10 @@ impl Lengths {
                         self.add_length(body.total);
                     }
                 } else {
-                    let max = self.max.wrapping_add(body.max.wrapping_mul(count));
-                    self.valid &= body.valid && body.fixed && max >= self.max;
+                    // A possessive repeat doesn't need a body of fixed length.
+                    let max = self.max.wrapping_add(body.total.wrapping_mul(count));
+                    self.valid &=
+                        body.valid && (body.fixed || *possessive) && max >= self.max;
                     self.max = max;
                     self.total = self.total.wrapping_add(body.total.wrapping_mul(count));
                 }
@@ -197,9 +206,14 @@ impl Lengths {
 /// A lookbehind, which Java runs from the shortest length to its maximum length. When the
 /// maximum has wrapped around to `i32::MIN + k`, Java's search only reaches back when it is
 /// at least `k` UTF-16 units into the text, here approximated by `k` characters.
-fn lookbehind(ix: usize, look: Look, child: Node) -> Result<Node> {
+fn lookbehind(
+    ix: usize,
+    look: Look,
+    child: Node,
+    has_unbounded_repeat: bool,
+) -> Result<Node> {
     let lengths = Lengths::of(&child);
-    if !lengths.valid {
+    if !lengths.valid || has_unbounded_repeat {
         return Err(error(
             ix,
             "Look-behind group does not have an obvious maximum length",
@@ -225,6 +239,7 @@ fn lookbehind(ix: usize, look: Look, child: Node) -> Result<Node> {
         lo: k as usize,
         hi: k as usize,
         greedy: true,
+        possessive: false,
         of_group: false,
     };
     Ok(match look {
@@ -243,6 +258,11 @@ struct Parser<'a> {
     groups: usize,
     group_names: HashMap<String, usize>,
     backref_case: Option<BackrefCase>,
+    /// Repeats of a zero-width group that Java rejects in a lookbehind, which are dropped
+    /// from the tree.
+    unbounded_repeats: usize,
+    /// Alternations and quantifiers parsed so far.
+    branches_and_repeats: usize,
 }
 
 /// One item of a character class.
@@ -255,8 +275,10 @@ enum ClassItem {
 /// How an atom was written, which matters when it is repeated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AtomKind {
-    /// A capturing group.
-    Capture,
+    /// A capturing group. `complex` is whether it contains an alternation or a quantifier.
+    Capture {
+        complex: bool,
+    },
     /// Any other group.
     Group,
     Other,
@@ -429,6 +451,7 @@ impl Parser<'_> {
         if self.byte(ix) != Some(b'|') {
             return Ok((ix, first));
         }
+        self.branches_and_repeats += 1;
         let mut branches = vec![first];
         while self.byte(ix) == Some(b'|') {
             let (next, branch) = self.parse_seq(ix + 1, depth)?;
@@ -516,6 +539,7 @@ impl Parser<'_> {
             Some(b'{') => self.parse_braces(ix)?,
             _ => return Ok((ix, atom)),
         };
+        self.branches_and_repeats += 1;
         let ix = self.skip_space_and_empty_quotes(ix);
         let (mut ix, greedy, possessive) = match self.byte(ix) {
             Some(b'?') => (ix + 1, false, false),
@@ -535,13 +559,31 @@ impl Parser<'_> {
         self.no_quantifier(ix)?;
         let of_group = kind != AtomKind::Other;
         let node = if atom.is_zero_width() {
-            // A zero-width expression matches the same however often it is repeated.
+            // A zero-width expression matches the same however often it is repeated, so the
+            // repeat goes away. Java still checks it in a lookbehind, where a repeated
+            // group needs a body of fixed length unless it is possessive.
+            if of_group && (lo, hi) != (0, 1) && !possessive {
+                let body = Lengths::of(&atom);
+                self.unbounded_repeats += usize::from(!(body.valid && body.fixed));
+            }
             match (atom, lo, hi) {
-                (Node::Empty, ..) | (_, _, 0) => Node::Empty,
+                (Node::Empty, ..) => Node::Empty,
+                // Java doesn't run an atom repeated zero times, but a group in it still
+                // counts in the numbering, and stays unset.
+                (atom, _, 0) if atom.has_group() => Node::Alt(vec![
+                    Node::Empty,
+                    Node::Concat(vec![
+                        Node::Look(Look::AheadNeg, Box::new(Node::Empty)),
+                        atom,
+                    ]),
+                ]),
+                (_, _, 0) => Node::Empty,
                 (atom, 0, _) if !greedy => Node::Alt(vec![Node::Empty, atom]),
                 // Java runs a capturing group that may repeat more than once, but doesn't
                 // set it
-                (Node::Group(body), 0, 2..) if kind == AtomKind::Capture => {
+                (Node::Group(body), 0, 2..)
+                    if kind == AtomKind::Capture { complex: false } && !possessive =>
+                {
                     Node::Concat(vec![
                         Node::Alt(vec![Node::Group(Box::new(never())), Node::Empty]),
                         Node::Alt(vec![*body, Node::Empty]),
@@ -565,6 +607,7 @@ impl Parser<'_> {
                 lo,
                 hi,
                 greedy,
+                possessive,
                 of_group,
             }
         };
@@ -729,18 +772,27 @@ impl Parser<'_> {
                 self.group_names.insert(name.clone(), self.groups);
             }
         }
+        let unbounded_repeats = self.unbounded_repeats;
+        let branches_and_repeats = self.branches_and_repeats;
         let (end, child) = self.parse_alt(body, depth)?;
+        let has_unbounded_repeat = self.unbounded_repeats > unbounded_repeats;
         if self.byte(end) != Some(b')') {
             return Err(error(end, "Unclosed group"));
         }
         self.flags = saved_flags;
         let node = match kind {
-            Kind::Capture(_) => (Node::Group(Box::new(child)), AtomKind::Capture),
+            Kind::Capture(_) => (
+                Node::Group(Box::new(child)),
+                AtomKind::Capture {
+                    complex: self.branches_and_repeats > branches_and_repeats,
+                },
+            ),
             Kind::NonCapture => (child, AtomKind::Group),
             Kind::Atomic => (Node::Atomic(Box::new(child)), AtomKind::Group),
-            Kind::Look(look @ (Look::Behind | Look::BehindNeg)) => {
-                (lookbehind(ix, look, child)?, AtomKind::Group)
-            }
+            Kind::Look(look @ (Look::Behind | Look::BehindNeg)) => (
+                lookbehind(ix, look, child, has_unbounded_repeat)?,
+                AtomKind::Group,
+            ),
             Kind::Look(look) => (Node::Look(look, Box::new(child)), AtomKind::Group),
         };
         Ok((end + 1, Some(node)))

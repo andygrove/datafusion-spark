@@ -45,14 +45,16 @@
 //!   can also stop in the middle of a surrogate pair, after an empty match or in a
 //!   lookbehind next to a supplementary character, which has no UTF-8 equivalent.
 //! - `\X`, `\b{g}`, `\N{...}`, the `CANON_EQ` flag `(?c)`, groups or classes nested 64
-//!   deep, a pattern with case-insensitive backreferences both with and without Unicode case
-//!   folding, and a pattern with more than about 90 `\b` or `\B` are not supported, and give
-//!   [`Error::Unsupported`].
+//!   deep, and a pattern with case-insensitive backreferences both with and without Unicode
+//!   case folding are not supported, and give [`Error::Unsupported`]. So does a search of text
+//!   with combining marks or other unusual characters, see below, with a pattern that has
+//!   more than about 90 `\b` or `\B`.
 //! - fancy-regex runs a pattern with the regex crate where it can, and on its own
 //!   backtracking VM where the pattern needs it, such as with a backreference, a lookbehind,
 //!   `(?m)^`, an atomic group, or a `$` that doesn't end the pattern. The VM gives up with
-//!   [`Error::Engine`] where Java keeps going: after 20 million backtracking steps, which a
-//!   search over a few megabytes of text without a match can reach, and when its stack
+//!   [`Error::Engine`] where Java keeps going: after 20 million backtracking steps in one
+//!   search, which a search over a few megabytes of text without a match can reach, so a row
+//!   with many matches can take far longer than one search, and when its stack
 //!   reaches a million entries, which a repeat over a long stretch of text can, like
 //!   `(?m)^.*$` on a line of a million characters. A pattern with `\b` finishes compiling the
 //!   first time it is used on text with combining marks or other unusual characters, and can
@@ -60,7 +62,11 @@
 //! - A few JDK quirks are not reproduced. Java tries the shortest match of a lookbehind first
 //!   and doesn't backtrack into it, which shows in the groups it sets. It keeps the groups set
 //!   in an atomic group, a possessive repeat or a negative lookaround after backtracking past
-//!   it. A trailing `&&` before the `]` of a class drops part of the class. And a lookbehind
+//!   it, and in some other places, such as a failed alternative with a lookahead, a failed
+//!   iteration of a loop, or a lazy loop. The groups set in a lookbehind can come from a match
+//!   that doesn't end where the lookbehind does. A counted loop ends at an iteration that
+//!   matches empty in Java, even below the minimum, where the body matches empty only at some
+//!   positions, like `a(?:\b-?){2}`. A trailing `&&` before the `]` of a class drops part of the class. And a lookbehind
 //!   only tries lengths up to Java's maximum, so it never matches some alternatives with an
 //!   unbounded repeat. `tests/java_regex.rs` lists them all.
 //!
@@ -147,6 +153,9 @@ struct Compiled {
     /// For a pattern with `\b`, a cheaper version for most text, see
     /// [`ast::word_boundary_is_simple`].
     simple: Option<fancy_regex::Regex>,
+    /// Whether the full translation is too large to compile, which only matters for text
+    /// that isn't simple.
+    too_large: bool,
 }
 
 impl Compiled {
@@ -161,14 +170,12 @@ impl Compiled {
             backref_fold,
             regex: OnceLock::new(),
             simple: None,
+            too_large: false,
         };
         if compiled.node.has_word_boundary() {
             let simple = compiled.translate(true);
-            if simple.len() + compiled.node.word_boundary_growth() > MAX_TRANSLATED_LEN {
-                return Err(Error::Unsupported(
-                    "a pattern with this many word boundaries".to_string(),
-                ));
-            }
+            compiled.too_large =
+                simple.len() + compiled.node.word_boundary_growth() > MAX_TRANSLATED_LEN;
             compiled.simple = Some(compile(&simple, backref_fold)?);
         } else {
             let regex = compile(&compiled.translate(false), backref_fold)?;
@@ -194,6 +201,9 @@ impl Compiled {
     fn regex_for(&self, text: &str) -> Result<&fancy_regex::Regex, Error> {
         match &self.simple {
             Some(simple) if ast::word_boundary_is_simple(text) => Ok(simple),
+            _ if self.too_large => Err(Error::Unsupported(
+                "a pattern with this many word boundaries on this text".to_string(),
+            )),
             _ => self
                 .regex
                 .get_or_init(|| compile(&self.translate(false), self.backref_fold))
@@ -578,8 +588,11 @@ mod tests {
         // the full translation of `\b` is only built when text needs it
         let re = JavaRegex::new(&r"\b".repeat(64)).unwrap();
         assert!(re.is_match("e\u{301}").unwrap());
+        // too many for the full translation, which only text like that needs
+        let re = JavaRegex::new(&r"\b".repeat(1024)).unwrap();
+        assert!(re.is_match("abc").unwrap());
         assert!(matches!(
-            JavaRegex::new(&r"\b".repeat(1024)).unwrap_err(),
+            re.is_match("e\u{301}").unwrap_err(),
             Error::Unsupported(_)
         ));
     }

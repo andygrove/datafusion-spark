@@ -38,6 +38,10 @@ pub(crate) enum Node {
         /// `usize::MAX` for no upper limit.
         hi: usize,
         greedy: bool,
+        /// Whether the repeat was written with a possessive quantifier, like `a*+`. The
+        /// translation wraps such a repeat in an atomic group, this is for working out the
+        /// length of a lookbehind.
+        possessive: bool,
         /// Whether the repeated atom was written as a group, like `(?:a)*` rather than `a*`,
         /// which Java treats differently in a lookbehind.
         of_group: bool,
@@ -169,7 +173,7 @@ impl Node {
         }
     }
 
-    fn has_group(&self) -> bool {
+    pub(crate) fn has_group(&self) -> bool {
         self.any(&|n| matches!(n, Node::Group(_)))
     }
 

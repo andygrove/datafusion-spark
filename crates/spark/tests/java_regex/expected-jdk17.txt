@@ -4073,3 +4073,713 @@ o: 3-4
 p: [-\d-[a-c]\w]
 i: abcd-&[]^1x _
 o: 0-1 1-2 2-3 3-4 4-5 9-10 10-11 12-13
+## zero-width groups under repeats, review round 2
+p: ()*+
+i: 
+o: 0-0,0-0
+i: a
+o: 0-0,0-0 1-1,1-1
+p: (|)*
+i: 
+o: 0-0,0-0
+i: a
+o: 0-0,0-0 1-1,1-1
+p: (|){0,2}
+i: 
+o: 0-0,0-0
+i: a
+o: 0-0,0-0 1-1,1-1
+p: (^+)*
+i: 
+o: 0-0,0-0
+i: a
+o: 0-0,0-0 1-1,_
+p: ($?){0,}
+i: 
+o: 0-0,0-0
+i: a
+o: 0-0,0-0 1-1,1-1
+p: (()?)*
+i: 
+o: 0-0,0-0,0-0
+i: a
+o: 0-0,0-0,0-0 1-1,1-1,1-1
+p: ()*?
+i: 
+o: 0-0,_
+i: a
+o: 0-0,_ 1-1,_
+p: ()+
+i: 
+o: 0-0,0-0
+i: a
+o: 0-0,0-0 1-1,1-1
+p: (()*)+
+i: 
+o: 0-0,0-0,_
+i: a
+o: 0-0,0-0,_ 1-1,1-1,_
+p: (\b)*+
+i: 
+o: 0-0,_
+i: a
+o: 0-0,0-0 1-1,1-1
+p: ((?=a))*
+i: 
+o: 0-0,_
+i: a
+o: 0-0,_ 1-1,_
+p: (?:())*
+i: 
+o: 0-0,0-0
+i: a
+o: 0-0,0-0 1-1,1-1
+p: (){0}(y)
+i: y
+o: 0-1,_,0-1
+i: 
+o: NONE
+p: (\b){0}(y)
+i: y
+o: 0-1,_,0-1
+i: 
+o: NONE
+p: (^){0}(y)
+i: y
+o: 0-1,_,0-1
+i: 
+o: NONE
+p: ((?=y)){0}(y)
+i: y
+o: 0-1,_,0-1
+i: 
+o: NONE
+p: \1(){0}
+i: y
+o: NONE
+i: 
+o: NONE
+p: (){0}\1y
+i: y
+o: NONE
+i: 
+o: NONE
+p: (){0}(?<n>y)\k<n>
+i: y
+o: NONE
+i: 
+o: NONE
+p: (?<g2>){0}\k<g2>
+i: y
+o: NONE
+i: 
+o: NONE
+p: (?:()){0}(y)
+i: y
+o: 0-1,_,0-1
+i: 
+o: NONE
+p: (a){0}(y)
+i: y
+o: 0-1,_,0-1
+i: 
+o: NONE
+p: (a|){0}(y)
+i: y
+o: 0-1,_,0-1
+i: 
+o: NONE
+p: ()?{0}(y)
+i: y
+o: 0-1,0-0,0-1
+i: 
+o: NONE
+## lookbehind repeats that are lazy or possessive, or of an alternation
+p: (?<=ba*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=a*?)x
+i: x
+o: 0-1
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: 3-4
+i: abcabcx
+o: 6-7
+i: bbx
+o: 2-3
+p: (?<=ba+?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=ba*+)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=a*+)x
+i: x
+o: 0-1
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: 3-4
+i: abcabcx
+o: 6-7
+i: bbx
+o: 2-3
+p: (?<=ba++)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=ba{2,}?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=ba{2,}+)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=ba{2,})x
+i: x
+o: NONE
+i: bx
+o: NONE
+i: bax
+o: NONE
+i: baax
+o: 3-4
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: NONE
+p: (?<=ba*)x
+i: x
+o: NONE
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: 2-3
+p: (?<=ba{0,5}?)x
+i: x
+o: NONE
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: 2-3
+p: (?<=ba{0,5}+)x
+i: x
+o: NONE
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: 2-3
+p: (?<=(?:b)a*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=b?a*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=[bc]a*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=\Ra*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<!ba*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(|)*)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(?:|)*)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(|)*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(|)*+)x
+i: x
+o: 0-1,0-0
+i: bx
+o: 1-2,1-1
+i: bax
+o: 2-3,2-2
+i: baax
+o: 3-4,3-3
+i: abcx
+o: 3-4,3-3
+i: abcabcx
+o: 6-7,6-6
+i: bbx
+o: 2-3,2-2
+p: (?<=(|)+)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(|){0,3})x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(|)?)x
+i: x
+o: 0-1,0-0
+i: bx
+o: 1-2,1-1
+i: bax
+o: 2-3,2-2
+i: baax
+o: 3-4,3-3
+i: abcx
+o: 3-4,3-3
+i: abcabcx
+o: 6-7,6-6
+i: bbx
+o: 2-3,2-2
+p: (?<=(?:\b)*)x
+i: x
+o: 0-1
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: 3-4
+i: abcabcx
+o: 6-7
+i: bbx
+o: 2-3
+p: (?<=(?:\b|a)*)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(?:|a)*+)x
+i: x
+o: 0-1
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: 3-4
+i: abcabcx
+o: 6-7
+i: bbx
+o: 2-3
+p: (?<=(?:|a)*)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(?:a|b)*+)x
+i: x
+o: 0-1
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: 3-4
+i: abcabcx
+o: 6-7
+i: bbx
+o: 2-3
+p: (?<=(?:a|bc)*+)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(a{1,3})*+)x
+i: x
+o: 0-1,_
+i: bx
+o: 1-2,_
+i: bax
+o: 2-3,1-2
+i: baax
+o: 3-4,1-3
+i: abcx
+o: 3-4,0-1
+i: abcabcx
+o: 6-7,0-1
+i: bbx
+o: 2-3,_
+p: (?<=b(?:|a)*+)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(?:b|ccc)(?:|a)*+)x
+i: x
+o: NONE
+i: bx
+o: NONE
+i: bax
+o: NONE
+i: baax
+o: NONE
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: 2-3
+p: (?<=(?:b|ccc)a*?)x
+i: x
+o: NONE
+i: bx
+o: NONE
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: 2-3
+p: (?<=b|ca*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(?>b)a*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(?>ba*))x
+i: x
+o: NONE
+i: bx
+o: 1-2
+i: bax
+o: 2-3
+i: baax
+o: 3-4
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: 2-3
+p: (?<=a*b*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=a*+b)x
+i: x
+o: NONE
+i: bx
+o: 1-2
+i: bax
+o: NONE
+i: baax
+o: NONE
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: 2-3
+p: (?<=ba*c*?)x
+i: x
+o: NONE
+i: bx
+o: NONE
+i: bax
+o: NONE
+i: baax
+o: NONE
+i: abcx
+o: NONE
+i: abcabcx
+o: NONE
+i: bbx
+o: NONE
+p: (?<=ba*?c*)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=a*a*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=x{2}a*+)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=(abc)*?)x
+i: x
+o: 0-1,_
+i: bx
+o: 1-2,_
+i: bax
+o: 2-3,_
+i: baax
+o: 3-4,_
+i: abcx
+o: 3-4,_
+i: abcabcx
+o: 6-7,_
+i: bbx
+o: 2-3,_
+p: (?<=(abc)*+)x
+i: x
+o: 0-1,_
+i: bx
+o: 1-2,_
+i: bax
+o: 2-3,_
+i: baax
+o: 3-4,_
+i: abcx
+o: 3-4,0-3
+i: abcabcx
+o: 6-7,3-6
+i: bbx
+o: 2-3,_
+p: (?<=(ab)*+)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+p: (?<=b(a)*?)x
+e: Look-behind group does not have an obvious maximum length
+i: x
+i: bx
+i: bax
+i: baax
+i: abcx
+i: abcabcx
+i: bbx
+## many word boundaries
+p: \bw0\b|\bw1\b|\bw2\b|\bw3\b|\bw4\b|\bw5\b|\bw6\b|\bw7\b|\bw8\b|\bw9\b|\bw10\b|\bw11\b|\bw12\b|\bw13\b|\bw14\b|\bw15\b|\bw16\b|\bw17\b|\bw18\b|\bw19\b|\bw20\b|\bw21\b|\bw22\b|\bw23\b|\bw24\b|\bw25\b|\bw26\b|\bw27\b|\bw28\b|\bw29\b|\bw30\b|\bw31\b|\bw32\b|\bw33\b|\bw34\b|\bw35\b|\bw36\b|\bw37\b|\bw38\b|\bw39\b|\bw40\b|\bw41\b|\bw42\b|\bw43\b|\bw44\b|\bw45\b|\bw46\b|\bw47\b|\bw48\b|\bw49\b
+i: w0
+o: 0-2
+i: w49 w1
+o: 0-3 4-6
+i: w50
+o: NONE
+i: é w7
+o: 2-4
+p: \bw0\b|\bw1\b|\bw2\b|\bw3\b|\bw4\b|\bw5\b|\bw6\b|\bw7\b|\bw8\b|\bw9\b|\bw10\b|\bw11\b|\bw12\b|\bw13\b|\bw14\b|\bw15\b|\bw16\b|\bw17\b|\bw18\b|\bw19\b|\bw20\b|\bw21\b|\bw22\b|\bw23\b|\bw24\b|\bw25\b|\bw26\b|\bw27\b|\bw28\b|\bw29\b|\bw30\b|\bw31\b|\bw32\b|\bw33\b|\bw34\b|\bw35\b|\bw36\b|\bw37\b|\bw38\b|\bw39\b|\bw40\b|\bw41\b|\bw42\b|\bw43\b|\bw44\b|\bw45\b|\bw46\b|\bw47\b|\bw48\b|\bw49\b|\bw50\b|\bw51\b|\bw52\b|\bw53\b|\bw54\b|\bw55\b|\bw56\b|\bw57\b|\bw58\b|\bw59\b|\bw60\b|\bw61\b|\bw62\b|\bw63\b|\bw64\b|\bw65\b|\bw66\b|\bw67\b|\bw68\b|\bw69\b|\bw70\b|\bw71\b|\bw72\b|\bw73\b|\bw74\b|\bw75\b|\bw76\b|\bw77\b|\bw78\b|\bw79\b|\bw80\b|\bw81\b|\bw82\b|\bw83\b|\bw84\b|\bw85\b|\bw86\b|\bw87\b|\bw88\b|\bw89\b|\bw90\b|\bw91\b|\bw92\b|\bw93\b|\bw94\b|\bw95\b|\bw96\b|\bw97\b|\bw98\b|\bw99\b
+i: w0
+o: 0-2
+i: w99 w1
+o: 0-3 4-6
+i: é w7
+o: 2-4
+## counted loops that end at an empty iteration
+p: a(?:\b-?){2}
+i: a-
+o: 0-1
+i: a
+o: 0-1
+p: a(?:\b-?){3}
+i: a-
+o: 0-1
+p: a(?:\b-?){2,3}
+i: a-
+o: 0-1
+p: a(?:\b-?){2,}
+i: a-
+o: 0-1
+p: a(?:\b-?)+
+i: a-
+o: 0-2
+p: \p{IsLatn}(\b(\W|)){2}
+i: \u{130}-
+o: 0-1,1-1,1-1
+## groups set in a lookbehind
+p: (?<=(b|ba))
+i: ba
+o: 1-1,0-1 2-2,0-2
+p: (?<=b(a){1,3}?)x
+i: baaax
+o: 4-5,3-4
+p: (?<=b(a){0,3}?)x
+i: baaax
+o: 4-5,3-4
+p: (?<=b(a)(a)??)x
+i: baax
+o: 3-4,1-2,2-3

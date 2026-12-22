@@ -22,6 +22,11 @@ const LOOKBEHIND_ALTERNATION: &str = "a lookbehind only tries lengths up to Java
      where an alternative whose length overflows doesn't count, like `bc+` in `(?<=a|bc+)`";
 const LOOKBEHIND_SHORTEST: &str = "Java tries the shortest match of a lookbehind first, and \
      doesn't backtrack into it, which shows in its groups";
+const LOOKBEHIND_GROUPS: &str = "the groups of a lookbehind can come from a match that \
+     doesn't end at the lookbehind's position, because fancy-regex runs the body forward from \
+     the start it found by searching backwards, without ending it at the lookbehind";
+const EMPTY_ITERATION: &str = "Java ends a counted loop at an iteration that matches empty, \
+     even below the minimum, where the body can match empty only at some positions";
 const LEFTOVER_CAPTURES: &str = "Java keeps the groups set in an atomic group, a possessive \
      repeat or a negative lookaround after backtracking past it";
 const TRAILING_INTERSECTION: &str =
@@ -71,6 +76,21 @@ const KNOWN_DIFFERENCES: &[(&str, Option<&str>, &str)] = &[
     ("(?<=(abc)*)x", Some("abcx"), LOOKBEHIND_SHORTEST),
     ("(?<=(a)*)x", Some("aax"), LOOKBEHIND_SHORTEST),
     ("(?<=(a[bc]d)*)x", Some("abdx"), LOOKBEHIND_SHORTEST),
+    (r"(?<=(a{1,3})*+)x", Some("bax"), LOOKBEHIND_SHORTEST),
+    (r"(?<=(a{1,3})*+)x", Some("baax"), LOOKBEHIND_SHORTEST),
+    (r"(?<=(a{1,3})*+)x", Some("abcx"), LOOKBEHIND_SHORTEST),
+    (r"(?<=(a{1,3})*+)x", Some("abcabcx"), LOOKBEHIND_SHORTEST),
+    (r"(?<=(abc)*+)x", Some("abcx"), LOOKBEHIND_SHORTEST),
+    (r"(?<=(abc)*+)x", Some("abcabcx"), LOOKBEHIND_SHORTEST),
+    ("(?<=(b|ba))", Some("ba"), LOOKBEHIND_GROUPS),
+    ("(?<=b(a){1,3}?)x", Some("baaax"), LOOKBEHIND_GROUPS),
+    ("(?<=b(a){0,3}?)x", Some("baaax"), LOOKBEHIND_GROUPS),
+    ("(?<=b(a)(a)??)x", Some("baax"), LOOKBEHIND_GROUPS),
+    (r"a(?:\b-?){2}", Some("a-"), EMPTY_ITERATION),
+    (r"a(?:\b-?){3}", Some("a-"), EMPTY_ITERATION),
+    (r"a(?:\b-?){2,3}", Some("a-"), EMPTY_ITERATION),
+    (r"a(?:\b-?){2,}", Some("a-"), EMPTY_ITERATION),
+    (r"\p{IsLatn}(\b(\W|)){2}", Some("\u{130}-"), EMPTY_ITERATION),
     (DEEP, None, UNSUPPORTED),
     (
         "(?<=a|bc+)c",
