@@ -45,8 +45,9 @@
 //!   can also stop in the middle of a surrogate pair, after an empty match or in a
 //!   lookbehind next to a supplementary character, which has no UTF-8 equivalent.
 //! - `\X`, `\b{g}`, `\N{...}`, the `CANON_EQ` flag `(?c)`, groups or classes nested 64
-//!   deep, and a pattern with case-insensitive backreferences both with and without Unicode
-//!   case folding are not supported, and give [`Error::Unsupported`].
+//!   deep, a pattern with case-insensitive backreferences both with and without Unicode case
+//!   folding, and a pattern with more than about 90 `\b` or `\B` are not supported, and give
+//!   [`Error::Unsupported`].
 //! - fancy-regex runs a pattern with the regex crate where it can, and on its own
 //!   backtracking VM where the pattern needs it, such as with a backreference, a lookbehind,
 //!   `(?m)^`, an atomic group, or a `$` that doesn't end the pattern. The VM gives up with
@@ -126,53 +127,67 @@ struct Inner {
     regex: Compiled,
     /// For a pattern with `\G`, the pattern for a search after an empty match, compiled on
     /// first use.
-    after_empty: Option<(ast::Node, OnceLock<Result<Compiled, Error>>)>,
+    after_empty: Option<OnceLock<Result<Compiled, Error>>>,
+    node: Arc<ast::Node>,
     backref_fold: Option<fn(char) -> char>,
 }
 
+/// The most bytes a translated pattern may have. Java's `\b` translates to about 90 KB of
+/// lookarounds, so this allows about 90 of them, which take about 200 ms to compile.
+const MAX_TRANSLATED_LEN: usize = 8 << 20;
+
 /// A translation of the pattern, compiled.
 struct Compiled {
-    translated: String,
-    /// The compiled `translated`. A pattern with `\b` compiles it on first use, as Java's
-    /// `\b` translates to large lookarounds.
+    node: Arc<ast::Node>,
+    after_empty: bool,
+    backref_fold: Option<fn(char) -> char>,
+    /// The full translation, compiled. A pattern with `\b` translates and compiles it on
+    /// first use, as Java's `\b` translates to large lookarounds.
     regex: OnceLock<Result<fancy_regex::Regex, Error>>,
     /// For a pattern with `\b`, a cheaper version for most text, see
     /// [`ast::word_boundary_is_simple`].
     simple: Option<fancy_regex::Regex>,
-    backref_fold: Option<fn(char) -> char>,
 }
 
 impl Compiled {
     fn new(
-        node: &ast::Node,
+        node: Arc<ast::Node>,
         after_empty: bool,
         backref_fold: Option<fn(char) -> char>,
     ) -> Result<Self, Error> {
-        let translate = |simple| {
-            let mut out = String::new();
-            node.translate(
-                &mut out,
-                Translation {
-                    simple,
-                    after_empty,
-                },
-            );
-            out
-        };
-        let translated = translate(false);
-        let regex = OnceLock::new();
-        let simple = if node.has_word_boundary() {
-            Some(compile(&translate(true), backref_fold)?)
-        } else {
-            let _ = regex.set(Ok(compile(&translated, backref_fold)?));
-            None
-        };
-        Ok(Compiled {
-            translated,
-            regex,
-            simple,
+        let mut compiled = Compiled {
+            node,
+            after_empty,
             backref_fold,
-        })
+            regex: OnceLock::new(),
+            simple: None,
+        };
+        if compiled.node.has_word_boundary() {
+            let simple = compiled.translate(true);
+            if simple.len() + compiled.node.word_boundary_growth() > MAX_TRANSLATED_LEN {
+                return Err(Error::Unsupported(
+                    "a pattern with this many word boundaries".to_string(),
+                ));
+            }
+            compiled.simple = Some(compile(&simple, backref_fold)?);
+        } else {
+            let regex = compile(&compiled.translate(false), backref_fold)?;
+            let _ = compiled.regex.set(Ok(regex));
+        }
+        Ok(compiled)
+    }
+
+    fn translate(&self, simple: bool) -> String {
+        let mut out = String::new();
+        let after_empty = self.after_empty;
+        self.node.translate(
+            &mut out,
+            Translation {
+                simple,
+                after_empty,
+            },
+        );
+        out
     }
 
     /// The compiled pattern to search `text` with.
@@ -181,7 +196,7 @@ impl Compiled {
             Some(simple) if ast::word_boundary_is_simple(text) => Ok(simple),
             _ => self
                 .regex
-                .get_or_init(|| compile(&self.translated, self.backref_fold))
+                .get_or_init(|| compile(&self.translate(false), self.backref_fold))
                 .as_ref()
                 .map_err(Clone::clone),
         }
@@ -192,8 +207,7 @@ impl fmt::Debug for JavaRegex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JavaRegex")
             .field("pattern", &self.inner.pattern)
-            .field("translated", &self.inner.regex.translated)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -205,11 +219,9 @@ impl JavaRegex {
             BackrefCase::Ascii => ascii_fold as fn(char) -> char,
             BackrefCase::Unicode => unicode_fold,
         });
-        let regex = Compiled::new(&parsed.node, false, backref_fold)?;
-        let after_empty = parsed
-            .node
-            .has_previous_match_end()
-            .then(|| (parsed.node, OnceLock::new()));
+        let node = Arc::new(parsed.node);
+        let regex = Compiled::new(Arc::clone(&node), false, backref_fold)?;
+        let after_empty = node.has_previous_match_end().then(OnceLock::new);
         Ok(JavaRegex {
             inner: Arc::new(Inner {
                 pattern: pattern.to_string(),
@@ -217,6 +229,7 @@ impl JavaRegex {
                 group_names: parsed.group_names,
                 regex,
                 after_empty,
+                node,
                 backref_fold,
             }),
         })
@@ -288,11 +301,14 @@ impl JavaRegex {
 
     /// The compiled pattern to search `text` with right after an empty match.
     fn regex_after_empty(&self, text: &str) -> Result<&fancy_regex::Regex, Error> {
-        let Some((node, compiled)) = &self.inner.after_empty else {
+        let inner = &*self.inner;
+        let Some(compiled) = &inner.after_empty else {
             return self.regex_for(text);
         };
         compiled
-            .get_or_init(|| Compiled::new(node, true, self.inner.backref_fold))
+            .get_or_init(|| {
+                Compiled::new(Arc::clone(&inner.node), true, inner.backref_fold)
+            })
             .as_ref()
             .map_err(Clone::clone)?
             .regex_for(text)
@@ -544,6 +560,26 @@ mod tests {
         );
         assert!(matches!(
             JavaRegex::new(r"\X").unwrap_err(),
+            Error::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn long_class_intersection() {
+        // parsed without recursing for each `&&`
+        let pattern = format!("[a{}]", "&&a".repeat(100_000));
+        let re = JavaRegex::new(&pattern).unwrap();
+        assert!(re.is_match("a").unwrap());
+        assert!(!re.is_match("b").unwrap());
+    }
+
+    #[test]
+    fn many_word_boundaries() {
+        // the full translation of `\b` is only built when text needs it
+        let re = JavaRegex::new(&r"\b".repeat(64)).unwrap();
+        assert!(re.is_match("e\u{301}").unwrap());
+        assert!(matches!(
+            JavaRegex::new(&r"\b".repeat(1024)).unwrap_err(),
             Error::Unsupported(_)
         ));
     }

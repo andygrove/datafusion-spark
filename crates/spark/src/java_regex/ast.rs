@@ -115,6 +115,24 @@ impl Node {
         self.any(&|n| matches!(n, Node::Assertion(Assertion::WordBoundary { .. })))
     }
 
+    /// How many bytes longer the full translation is than the simple one, see
+    /// [`Translation::simple`], which writes `\b` and `\B` as they are.
+    pub(crate) fn word_boundary_growth(&self) -> usize {
+        match self {
+            Node::Assertion(Assertion::WordBoundary { unicode, negated }) => {
+                WordBoundary::translation(*unicode, *negated).len() - 2
+            }
+            Node::Concat(nodes) | Node::Alt(nodes) => {
+                nodes.iter().map(Node::word_boundary_growth).sum()
+            }
+            Node::Group(node)
+            | Node::Atomic(node)
+            | Node::Look(_, node)
+            | Node::Repeat { node, .. } => node.word_boundary_growth(),
+            _ => 0,
+        }
+    }
+
     /// Whether the pattern has a `\G`.
     pub(crate) fn has_previous_match_end(&self) -> bool {
         self.any(&|n| matches!(n, Node::Assertion(Assertion::PreviousMatchEnd)))
@@ -303,16 +321,7 @@ impl Assertion {
                 out.push_str(if negated { r"\B" } else { r"\b" })
             }
             Assertion::WordBoundary { unicode, negated } => {
-                let words = if unicode {
-                    &*UNICODE_WORD_BOUNDARY
-                } else {
-                    &*WORD_BOUNDARY
-                };
-                out.push_str(if negated {
-                    &words.not_boundary
-                } else {
-                    &words.boundary
-                });
+                out.push_str(WordBoundary::translation(unicode, negated))
             }
         }
     }
@@ -324,6 +333,20 @@ struct WordBoundary {
 }
 
 impl WordBoundary {
+    /// The translation of `\b`, or `\B` when negated, with or without the `U` flag.
+    fn translation(unicode: bool, negated: bool) -> &'static str {
+        let words = if unicode {
+            &*UNICODE_WORD_BOUNDARY
+        } else {
+            &*WORD_BOUNDARY
+        };
+        if negated {
+            &words.not_boundary
+        } else {
+            &words.boundary
+        }
+    }
+
     /// Word boundaries from lookarounds that test whether the characters before and after
     /// the position are word characters.
     fn new(before: &str, not_before: &str, after: &str, not_after: &str) -> Self {

@@ -489,7 +489,7 @@ impl Parser<'_> {
 
     /// Fails if a quantifier follows something that can't be repeated, like `(?i)`.
     fn no_quantifier(&self, ix: usize) -> Result<()> {
-        let ix = self.skip_space(ix);
+        let ix = self.skip_space_and_empty_quotes(ix);
         match self.byte(ix) {
             Some(c @ (b'?' | b'*' | b'+')) => Err(error(
                 ix,
@@ -500,13 +500,15 @@ impl Parser<'_> {
         }
     }
 
+    /// Java drops an empty `\Q\E` before parsing, so a quantifier after one applies to the
+    /// atom before it, as in `(?:ab)\Q\E+`.
     fn parse_quantifier(
         &mut self,
         ix: usize,
         atom: Node,
         kind: AtomKind,
     ) -> Result<(usize, Node)> {
-        let ix = self.skip_space(ix);
+        let ix = self.skip_space_and_empty_quotes(ix);
         let (ix, lo, hi) = match self.byte(ix) {
             Some(b'?') => (ix + 1, 0, 1),
             Some(b'*') => (ix + 1, 0, usize::MAX),
@@ -514,7 +516,7 @@ impl Parser<'_> {
             Some(b'{') => self.parse_braces(ix)?,
             _ => return Ok((ix, atom)),
         };
-        let ix = self.skip_space(ix);
+        let ix = self.skip_space_and_empty_quotes(ix);
         let (mut ix, greedy, possessive) = match self.byte(ix) {
             Some(b'?') => (ix + 1, false, false),
             Some(b'+') => (ix + 1, true, true),
@@ -522,8 +524,10 @@ impl Parser<'_> {
         };
         // Java parses a counted repeat right after a quantifier, with a `?` or `+` after it,
         // and then ignores them.
-        while self.byte(self.skip_space(ix)) == Some(b'{') {
-            ix = self.skip_space(self.parse_braces(self.skip_space(ix))?.0);
+        while self.byte(self.skip_space_and_empty_quotes(ix)) == Some(b'{') {
+            ix = self.skip_space_and_empty_quotes(
+                self.parse_braces(self.skip_space_and_empty_quotes(ix))?.0,
+            );
             if matches!(self.byte(ix), Some(b'?' | b'+')) {
                 ix += 1;
             }
@@ -1071,7 +1075,7 @@ impl Parser<'_> {
         if negated {
             ix += 1;
         }
-        let (ix, set) = self.parse_class_body(ix, depth, true)?;
+        let (ix, set) = self.parse_class_body(ix, depth)?;
         let mut set = set.unwrap_or_default();
         if negated {
             set.negate();
@@ -1081,11 +1085,11 @@ impl Parser<'_> {
     }
 
     /// Parses the items of a character class up to its closing `]`, and returns the position
-    /// of the `]` with the set, or `None` if there were no items. `first` is whether this is the
-    /// start of the class, where a `]` is a literal.
+    /// of the `]` with the set, or `None` if there were no items. A `]` at the start of the
+    /// class is a literal.
     ///
     /// `A&&B` is the intersection of `A` with everything after the `&&`, so `[a&&b&&c]` is
-    /// `a ∩ (b ∩ c)`. A `&&` followed by `]` or `&` does nothing, so `[a&&&b]` is the union of
+    /// `a ∩ b ∩ c`. A `&&` followed by `]` or `&` does nothing, so `[a&&&b]` is the union of
     /// `a`, `&` and `b`, unless nothing came before it either, which is an error.
     ///
     /// The characters in a `\Q...\E` are literals, but the last one can start a range and
@@ -1094,8 +1098,20 @@ impl Parser<'_> {
         &self,
         mut ix: usize,
         depth: usize,
-        mut first: bool,
     ) -> Result<(usize, Option<CharSet>)> {
+        let mut first = true;
+        // `None` stands for no items, which is also what an intersection with no items is
+        let meet = |left: Option<CharSet>, right: Option<CharSet>| match (left, right) {
+            (Some(mut left), Some(right)) => {
+                left.intersect(&right);
+                Some(left)
+            }
+            (left, None) => left,
+            (None, right) => right,
+        };
+        // the intersection of the parts before the last `&&`, and the union of the items
+        // after it
+        let mut intersection: Option<CharSet> = None;
         let mut union: Option<CharSet> = None;
         // the end of the quoted text, while in a `\Q...\E`
         let mut quote: Option<usize> = None;
@@ -1116,7 +1132,7 @@ impl Parser<'_> {
                     return Err(error(ix, "Unclosed character class"));
                 };
                 match c {
-                    ']' if !first => return Ok((ix, union)),
+                    ']' if !first => return Ok((ix, meet(intersection, union))),
                     '[' => {
                         let (next, set) = self.parse_class(ix, depth)?;
                         ix = next;
@@ -1132,16 +1148,12 @@ impl Parser<'_> {
                             first = false;
                             continue;
                         }
-                        let (end, right) = self.parse_class_body(ix + 2, depth, false)?;
-                        let set = match (union, right) {
-                            (Some(mut left), Some(right)) => {
-                                left.intersect(&right);
-                                Some(left)
-                            }
-                            (left, None) => left,
-                            (None, right) => right,
-                        };
-                        return Ok((end, set));
+                        // intersection is associative, so `a ∩ (b ∩ c)` can be worked out
+                        // from the left, without recursing for each `&&`
+                        intersection = meet(intersection, union.take());
+                        ix += 2;
+                        first = false;
+                        continue;
                     }
                     '\\' => {
                         if let Some((start, end)) = self.quote_at(ix) {

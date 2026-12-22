@@ -1886,6 +1886,41 @@ i: abx
 p: (?<=(?:a)*bc(?:d){2})x
 i: abcddx
 
+## empty quotes before quantifiers
+p: \A(?:ab)\Q\E+\z
+i: abab
+p: (ab)\Q\E\Q\E{2}
+i: abab
+p: a+\Q\E?
+i: aaa
+p: a+\Q\E+
+i: aaa
+p: a*\Q\E{2}
+i: aa
+p: a*{2}\Q\E?
+i: aa
+p: (?i)\Q\E*
+p: \Q\E+
+p: [a]\Q\E+
+i: aa
+p: \Qab\E\Q\E+
+i: abb
+p: (?x)(?:ab) \Q\E +
+i: abab
+
+## counted repeats before multibyte characters
+p: a{2,2é
+p: a{2é
+p: a{é
+p: a{2,é
+p: a{2,3é
+
+## long class intersections
+p: [a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a]
+i: ab
+p: [a-z&&[^b]&&[^c]&&\w&&[a-d]]
+i: abcde
+
 ## nesting depth
 p: (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 i: a

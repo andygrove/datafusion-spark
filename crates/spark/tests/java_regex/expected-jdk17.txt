@@ -2818,6 +2818,56 @@ o: NONE
 p: (?<=(?:a)*bc(?:d){2})x
 i: abcddx
 o: 5-6
+## empty quotes before quantifiers
+p: \A(?:ab)\Q\E+\z
+i: abab
+o: 0-4
+p: (ab)\Q\E\Q\E{2}
+i: abab
+o: 0-4,2-4
+p: a+\Q\E?
+i: aaa
+o: 0-1 1-2 2-3
+p: a+\Q\E+
+i: aaa
+o: 0-3
+p: a*\Q\E{2}
+i: aa
+o: 0-2 2-2
+p: a*{2}\Q\E?
+i: aa
+o: 0-2 2-2
+p: (?i)\Q\E*
+e: Dangling meta character '*'
+p: \Q\E+
+e: Dangling meta character '+'
+p: [a]\Q\E+
+i: aa
+o: 0-2
+p: \Qab\E\Q\E+
+i: abb
+o: 0-3
+p: (?x)(?:ab) \Q\E +
+i: abab
+o: 0-4
+## counted repeats before multibyte characters
+p: a{2,2é
+e: Unclosed counted closure
+p: a{2é
+e: Unclosed counted closure
+p: a{é
+e: Illegal repetition
+p: a{2,é
+e: Unclosed counted closure
+p: a{2,3é
+e: Unclosed counted closure
+## long class intersections
+p: [a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a&&a]
+i: ab
+o: 0-1
+p: [a-z&&[^b]&&[^c]&&\w&&[a-d]]
+i: abcde
+o: 0-1 3-4
 ## nesting depth
 p: (((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 i: a
