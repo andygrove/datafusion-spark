@@ -532,3 +532,51 @@ fn calls_with_special_syntax_parse_arguments_once() {
         roundtrip(sql);
     }
 }
+
+#[test]
+fn line_comments_end_like_spark() {
+    // A carriage return ends the comment, so the filter is not swallowed.
+    canonical(
+        "INSERT INTO t SELECT 1 -- note\rWHERE false",
+        "INSERT INTO t SELECT 1 WHERE FALSE",
+    );
+    canonical("SELECT 1 -- note\r\nWHERE false", "SELECT 1 WHERE FALSE");
+    // A backslash before a line feed continues the comment.
+    canonical("SELECT 1 -- note \\\nWHERE false", "SELECT 1");
+    canonical("SELECT 1 -- note \\\r\nWHERE false", "SELECT 1 WHERE FALSE");
+}
+
+#[test]
+fn property_keys_are_single_strings() {
+    let printed =
+        roundtrip("CREATE TABLE e (v INT) USING json OPTIONS ('path' '/tmp/x')");
+    assert!(printed.contains("'path' = '/tmp/x'"), "{printed}");
+}
+
+#[test]
+fn only_functions_are_dropped_as_temporary() {
+    same("DROP TEMPORARY FUNCTION f");
+    for sql in ["DROP TEMPORARY TABLE t", "DROP TEMPORARY VIEW v"] {
+        assert!(parse_sql(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn nested_hints_share_the_limits() {
+    let mut sql = "SELECT 1".to_string();
+    for _ in 0..10 {
+        sql = format!("SELECT /*+ H(({sql})) */ 1");
+    }
+    let err = Parser::new(&sql)
+        .unwrap()
+        .with_max_depth(4)
+        .parse_statements()
+        .unwrap_err();
+    assert!(err.message.contains("nested too deeply"), "{err}");
+    let err = Parser::new(&sql)
+        .unwrap()
+        .with_max_tree_height(4)
+        .parse_statements()
+        .unwrap_err();
+    assert!(err.message.contains("nested too deeply"), "{err}");
+}

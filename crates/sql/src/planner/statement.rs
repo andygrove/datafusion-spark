@@ -11,6 +11,7 @@ use arrow::datatypes::{Field, Schema};
 use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, not_impl_err, plan_datafusion_err, plan_err,
 };
+use datafusion_expr::TableType;
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::logical_plan::EmptyRelation;
 use datafusion_expr::logical_plan::information_schema::ColumnsDetail;
@@ -70,6 +71,19 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                         "CREATE GLOBAL TEMPORARY VIEW is not supported"
                     );
                 }
+                let name = table_reference(&view.name)?;
+                if view.or_replace
+                    && view.kind == ViewKind::Temporary
+                    && let Ok(existing) = self.context.get_table_source(name.clone())
+                    && existing.table_type() != TableType::View
+                {
+                    // Spark keeps temporary views in their own namespace, so a
+                    // temporary view never replaces a table. DataFusion has one
+                    // namespace and would deregister the table, and its rows.
+                    return plan_err!(
+                        "CREATE OR REPLACE TEMPORARY VIEW cannot replace the table {name}"
+                    );
+                }
                 let plan = self.plan_query(&view.query, ctx)?;
                 let plan = if view.columns.is_empty() {
                     plan
@@ -81,7 +95,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     self.apply_table_alias(plan, Some(&alias))?
                 };
                 Ok(LogicalPlan::Ddl(DdlStatement::CreateView(CreateView {
-                    name: table_reference(&view.name)?,
+                    name,
                     input: Arc::new(plan),
                     or_replace: view.or_replace,
                     definition: Some(view.query.to_string()),

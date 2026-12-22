@@ -563,6 +563,8 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                     .iter()
                     .map(|s| plan_set(s, ctx))
                     .collect::<Result<Vec<_>>>()?;
+                // Every prefix is a grouping set, so check before copying them.
+                check_grouping_sets(sets.len().saturating_add(1))?;
                 (0..=sets.len()).rev().map(|n| sets[..n].concat()).collect()
             }
             GroupByItem::Cube(sets) => {
@@ -654,17 +656,18 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         ctx: &mut PlannerContext,
     ) -> Result<Vec<SortExpr>> {
         let schema = plan.schema();
+        let columns = visible_fields(schema);
         items
             .iter()
             .map(|item| {
                 if let Some(position) = ordinal(&item.expr) {
-                    if position == 0 || position > schema.fields().len() {
+                    if position == 0 || position > columns.len() {
                         return plan_err!(
                             "ORDER BY position {position} is not in the select list (valid positions are 1 to {})",
-                            schema.fields().len()
+                            columns.len()
                         );
                     }
-                    let (q, f) = schema.qualified_field(position - 1);
+                    let (q, f) = columns[position - 1];
                     return Ok(sort_expr(column_expr(q, f), item));
                 }
                 Ok(sort_expr(self.plan_expr(&item.expr, schema, ctx)?, item))
@@ -842,10 +845,14 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 LogicalPlanBuilder::from(plan).project(exprs)?.build()
             }
             PipeOperator::Set(assignments) => {
-                let fields = visible_fields(&schema);
-                let mut exprs: Vec<Expr> =
-                    fields.iter().map(|(q, f)| column_expr(*q, f)).collect();
+                // Spark projects after each assignment, so a later one sees
+                // the values that the earlier ones set.
+                let mut plan = plan;
                 for (column, value) in assignments {
+                    let schema = Arc::clone(plan.schema());
+                    let fields = visible_fields(&schema);
+                    let mut exprs: Vec<Expr> =
+                        fields.iter().map(|(q, f)| column_expr(*q, f)).collect();
                     let position = fields
                         .iter()
                         .position(|(_, f)| f.name().eq_ignore_ascii_case(&column.value))
@@ -857,8 +864,9 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                         })?;
                     let name = fields[position].1.name().clone();
                     exprs[position] = self.plan_expr(value, &schema, ctx)?.alias(name);
+                    plan = LogicalPlanBuilder::from(plan).project(exprs)?.build()?;
                 }
-                LogicalPlanBuilder::from(plan).project(exprs)?.build()
+                Ok(plan)
             }
             PipeOperator::Drop(columns) => {
                 let exprs: Vec<Expr> = visible_fields(&schema)
@@ -883,7 +891,7 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 self.plan_limit(plan, limit.as_ref(), offset.as_ref(), ctx)
             }
             PipeOperator::OrderBy(items) => {
-                let sorts = self.plan_sort_exprs(items, &schema, ctx)?;
+                let sorts = self.plan_output_order_by(&plan, items, ctx)?;
                 Ok(sort(plan, sorts))
             }
             PipeOperator::Aggregate {
@@ -1113,6 +1121,8 @@ fn column_name(expr: &ast::Expr) -> String {
 fn ordinal(expr: &ast::Expr) -> Option<usize> {
     match expr {
         ast::Expr::Literal(Literal::Number(digits, None)) => digits.parse().ok(),
+        // Spark drops the parentheses before it looks for an ordinal.
+        ast::Expr::Nested(inner) => ordinal(inner),
         _ => None,
     }
 }

@@ -85,7 +85,14 @@ impl Visitor<'_> {
                     self.query(query);
                 }
             }
-            Statement::CreateView(view) => self.query(&view.query),
+            Statement::CreateView(view) => {
+                // The planner checks that a temporary view does not replace a
+                // table, so it needs to know the table that has its name.
+                if view.or_replace && view.kind == ViewKind::Temporary {
+                    self.add(&view.name);
+                }
+                self.query(&view.query)
+            }
             Statement::Insert(insert) => {
                 self.add(&insert.table);
                 self.query(&insert.source);

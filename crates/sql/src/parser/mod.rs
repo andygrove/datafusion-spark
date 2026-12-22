@@ -240,12 +240,12 @@ pub struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token<'a>>,
     pos: usize,
-    depth: usize,
-    max_depth: usize,
+    pub(crate) depth: usize,
+    pub(crate) max_depth: usize,
     /// The height of the tallest tree built so far at the current nesting
     /// level. See [`Parser::nested`].
     pub(crate) height: usize,
-    max_tree_height: usize,
+    pub(crate) max_tree_height: usize,
     extensions: Vec<Arc<dyn ParserExtension>>,
     /// The positions of the tokens read as `?` parameters, so that
     /// rewinding also takes back their numbers.
@@ -586,6 +586,16 @@ impl<'a> Parser<'a> {
             parts.push(self.parse_ident()?);
         }
         Ok(ObjectName(parts))
+    }
+
+    /// Parses exactly one string literal, without joining the ones after it.
+    /// Spark takes a property key this way, so `OPTIONS ('path' '/tmp/x')` is
+    /// the key `path` with a value, not the key `path/tmp/x`.
+    pub fn parse_single_string(&mut self) -> PResult<String> {
+        if self.peek().kind != TokenKind::String {
+            return Err(self.expected("a string literal"));
+        }
+        Ok(lexer::string_value(self.advance().text))
     }
 
     /// Parses a string literal, joining adjacent ones.

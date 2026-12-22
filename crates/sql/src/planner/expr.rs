@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, Spans, internal_datafusion_err, internal_err,
     not_impl_err, plan_datafusion_err, plan_err,
@@ -34,7 +35,7 @@ use super::coercion::{
     unify_rows, value_type, widen_decimal_float, widen_function_arguments,
     widen_in_subquery,
 };
-use super::using::{QualifiedField, is_internal, visible_fields};
+use super::using::{QualifiedField, is_internal, is_key_of, visible_fields};
 use super::utils::{
     Lookup, column_expr, lookup_column, qualifier_matches, select_output,
 };
@@ -43,6 +44,10 @@ use crate::ast::{
     self, BinaryOp, CastKind, FrameBound, FunctionArg, Ident, IsTest, LikePattern,
     LikeQuantifier, Literal, TrimSide, UnaryOp, WindowRef,
 };
+
+/// The largest value that `LIKE ANY` or `LIKE ALL` with several patterns
+/// copies into each pattern.
+const MAX_LIKE_VALUE_NODES: usize = 256;
 
 /// Functions Spark lets you call without parentheses. A column of the same
 /// name takes precedence, as in Spark.
@@ -715,6 +720,26 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
                 if patterns.is_empty() {
                     return plan_err!("LIKE ANY, SOME and ALL need at least one pattern");
                 }
+                if patterns.len() > 1 {
+                    // Each pattern gets its own copy of the value, which must
+                    // then give the same result in all of them, and which
+                    // must not grow the tree beyond what the parser allows.
+                    if value.is_volatile() {
+                        return not_impl_err!(
+                            "LIKE {quantifier:?} with several patterns on a non-deterministic value is not supported"
+                        );
+                    }
+                    let mut size = 0;
+                    value.apply(|_| {
+                        size += 1;
+                        Ok(TreeNodeRecursion::Continue)
+                    })?;
+                    if size > MAX_LIKE_VALUE_NODES {
+                        return not_impl_err!(
+                            "LIKE {quantifier:?} with several patterns on a value with more than {MAX_LIKE_VALUE_NODES} nodes is not supported"
+                        );
+                    }
+                }
                 let likes = patterns
                     .iter()
                     .map(|p| Ok(like(self.plan_expr_inner(p, schema, ctx)?, negated)))
@@ -775,9 +800,13 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
             return Ok(visible_fields(schema));
         };
         let parts: Vec<String> = qualifier.0.iter().map(|p| p.value.clone()).collect();
-        let fields: Vec<_> = schema
-            .iter()
-            .filter(|(q, _)| qualifier_matches(*q, &parts))
+        // The visible key of a `USING` join is among the columns of its
+        // relation, in front of the others, as in Spark. The key columns of
+        // the other side are not part of the star.
+        let matches = |q| qualifier_matches(q, &parts);
+        let fields: Vec<_> = visible_fields(schema)
+            .into_iter()
+            .filter(|(q, _)| matches(*q) || is_key_of(*q, schema, matches))
             .collect();
         if fields.is_empty() {
             return plan_err!(
@@ -1326,14 +1355,25 @@ impl<S: ContextProvider> SparkSqlPlanner<'_, S> {
         schema: &DFSchema,
         ctx: &mut PlannerContext,
     ) -> Result<Expr> {
+        if ctx.in_window_spec {
+            return plan_err!(
+                "A window function cannot be used in the PARTITION BY or ORDER BY of a window"
+            );
+        }
         let spec = self.resolve_window(over, ctx)?;
-        let partition_by = spec
-            .partition_by
-            .iter()
-            .filter(|e| !matches!(e, ast::Expr::Literal(_)))
-            .map(|e| self.plan_expr_inner(e, schema, ctx))
-            .collect::<Result<Vec<_>>>()?;
-        let mut order_by = self.plan_sort_exprs(&spec.order_by, schema, ctx)?;
+        ctx.in_window_spec = true;
+        let planned: Result<_> = (|| {
+            let partition_by = spec
+                .partition_by
+                .iter()
+                .filter(|e| !matches!(e, ast::Expr::Literal(_)))
+                .map(|e| self.plan_expr_inner(e, schema, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            let order_by = self.plan_sort_exprs(&spec.order_by, schema, ctx)?;
+            Ok((partition_by, order_by))
+        })();
+        ctx.in_window_spec = false;
+        let (partition_by, mut order_by) = planned?;
         let window_frame = match &spec.frame {
             Some(frame) => {
                 let frame = self.plan_window_frame(frame)?;

@@ -21,7 +21,7 @@ use datafusion_expr::{
 use super::coercion::widen_decimal_float;
 use super::expr::widened_binary;
 use super::using::{
-    QualifiedField, is_internal, key_qualifier, project_visible, visible_fields,
+    KeySide, QualifiedField, is_internal, key_qualifier, project_visible, visible_fields,
 };
 use super::utils::{Lookup, column_expr, lookup_column};
 use super::{PlannerContext, SparkSqlPlanner, normalize_name, table_reference};
@@ -427,19 +427,19 @@ fn join_using(
                 .filter(|(q, _)| q.is_none_or(is_internal))
                 .map(|(_, key)| key.clone()),
         );
-        let (key, name) = match join_type {
-            JoinType::Right => (right_key, right_field.name()),
+        let (key, name, side) = match join_type {
+            JoinType::Right => (right_key, right_field.name(), KeySide::Right),
             JoinType::Full => {
                 let sides = widen_decimal_float(vec![left_key, right_key], &schema);
                 let [left_key, right_key]: [Expr; 2] =
                     sides.try_into().expect("two sides");
                 let key = when(left_key.clone().is_not_null(), left_key)
                     .otherwise(right_key)?;
-                (key, left_field.name())
+                (key, left_field.name(), KeySide::Neither)
             }
-            _ => (left_key, left_field.name()),
+            _ => (left_key, left_field.name(), KeySide::Left),
         };
-        let qualifier = key_qualifier(left_qualifier, right_qualifier);
+        let qualifier = key_qualifier(left_qualifier, right_qualifier, side);
         projection.push(key.alias_qualified(Some(qualifier), name));
     }
     let joined = LogicalPlanBuilder::from(left)

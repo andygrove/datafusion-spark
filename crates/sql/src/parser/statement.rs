@@ -379,7 +379,7 @@ impl Parser<'_> {
     pub fn parse_properties(&mut self) -> PResult<Vec<Property>> {
         self.parse_parenthesized(|p| {
             let key = if p.peek().kind == TokenKind::String {
-                p.parse_string()?
+                p.parse_single_string()?
             } else {
                 let name = p.parse_object_name()?;
                 name.0
@@ -465,7 +465,12 @@ impl Parser<'_> {
 
     fn parse_drop(&mut self) -> PResult<Statement> {
         self.expect_keyword("DROP")?;
+        // Spark only has `DROP TEMPORARY FUNCTION`. A temporary view is
+        // dropped with a plain `DROP VIEW`.
         let temporary = self.eat_keyword("TEMPORARY");
+        if temporary && !self.at_keyword("FUNCTION") {
+            return Err(self.expected("FUNCTION"));
+        }
         let object_type = if self.eat_keyword("TABLE") {
             ObjectType::Table
         } else if self.eat_keyword("VIEW") {

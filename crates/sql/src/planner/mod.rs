@@ -232,6 +232,9 @@ pub(crate) struct PlannerContext {
     lambda_params: HashMap<String, FieldRef>,
     /// Named windows of the current `SELECT`, by lowercase name.
     windows: HashMap<String, ast::WindowSpec>,
+    /// Whether the partition or sort expressions of a window are being
+    /// planned, where a window function is not allowed.
+    in_window_spec: bool,
     /// Select-list aliases that `GROUP BY`, `HAVING`, `QUALIFY` and
     /// `ORDER BY` may refer to, by lowercase name.
     aliases: HashMap<String, Expr>,
@@ -249,6 +252,7 @@ impl PlannerContext {
         ctx.aliases.clear();
         ctx.select_output.clear();
         ctx.windows.clear();
+        ctx.in_window_spec = false;
         ctx
     }
 

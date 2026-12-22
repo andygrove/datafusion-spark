@@ -348,11 +348,33 @@ fn operator(bytes: &[u8]) -> LexResult {
 /// is not a comment.
 fn comment(rest: &str) -> Option<Result<usize, &'static str>> {
     match rest.as_bytes() {
-        [b'-', b'-', ..] => Some(Ok(rest.find('\n').map_or(rest.len(), |n| n + 1))),
+        [b'-', b'-', ..] => Some(Ok(line_comment(rest))),
         [b'/', b'*', b'+', ..] => None,
         [b'/', b'*', ..] => Some(block_comment(rest)),
         _ => None,
     }
+}
+
+/// The length of the `--` comment at the start of `rest`. As in Spark, it ends
+/// at a carriage return or a line feed, and a backslash before a line feed
+/// continues it on the next line.
+fn line_comment(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let mut i = 2;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\r' | b'\n' => break,
+            _ => i += 1,
+        }
+    }
+    if bytes.get(i) == Some(&b'\r') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'\n') {
+        i += 1;
+    }
+    i
 }
 
 /// The length of the nested block comment at the start of `rest`.

@@ -13,7 +13,8 @@
 //! columns it stands for. Its qualifier has the table name [`KEY_TABLE`], and
 //! a schema name that lists the relations whose `k` it hides. A schema is
 //! thus enough to resolve names, and a `k` from any other relation makes the
-//! name ambiguous, as in Spark.
+//! name ambiguous, as in Spark. Its catalog name is the relation whose key it
+//! is, which `t.*` needs to put the key among the columns of `t`.
 
 use arrow::datatypes::FieldRef;
 use datafusion_common::{DFSchema, Result, TableReference};
@@ -44,10 +45,29 @@ pub(crate) fn is_internal(qualifier: &TableReference) -> bool {
         && qualifier.schema().is_some_and(|s| s.starts_with(';'))
 }
 
+/// Which input of a `USING` join a visible key is the key of.
+#[derive(Clone, Copy)]
+pub(crate) enum KeySide {
+    Left,
+    Right,
+    /// A full join has a key of its own that belongs to neither side.
+    Neither,
+}
+
+/// The relation a column with this qualifier stands for, in quotes.
+fn key_source(qualifier: Option<&TableReference>) -> String {
+    match qualifier {
+        Some(q) if is_internal(q) => q.catalog().unwrap_or_default().to_string(),
+        Some(q) => quoted(q),
+        None => String::new(),
+    }
+}
+
 /// The qualifier of the visible key for the key columns of both sides.
 pub(crate) fn key_qualifier(
     left: Option<&TableReference>,
     right: Option<&TableReference>,
+    side: KeySide,
 ) -> TableReference {
     let mut relations = String::from(";");
     for side in [left, right] {
@@ -64,7 +84,31 @@ pub(crate) fn key_qualifier(
             }
         }
     }
-    TableReference::partial(relations, KEY_TABLE)
+    let source = match side {
+        KeySide::Left => key_source(left),
+        KeySide::Right => key_source(right),
+        KeySide::Neither => String::new(),
+    };
+    TableReference::full(source, relations, KEY_TABLE)
+}
+
+/// True if the visible key with this qualifier is the key of the relation
+/// that `matches` accepts, and is thus part of `t.*` for that `t`.
+pub(crate) fn is_key_of<'s>(
+    qualifier: Option<&TableReference>,
+    schema: &'s DFSchema,
+    matches: impl Fn(Option<&'s TableReference>) -> bool,
+) -> bool {
+    let Some(source) = qualifier
+        .filter(|q| hidden_relations(Some(q)).is_some())
+        .and_then(|q| q.catalog())
+        .filter(|source| !source.is_empty())
+    else {
+        return false;
+    };
+    schema
+        .iter()
+        .any(|(q, _)| q.is_some_and(|q| quoted(q) == source) && matches(q))
 }
 
 /// The parts of a name, each in quotes, so that no name can be mistaken for

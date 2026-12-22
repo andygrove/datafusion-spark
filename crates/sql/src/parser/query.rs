@@ -201,9 +201,15 @@ impl Parser<'_> {
         let mut select = Select::new(vec![]);
         while self.peek().kind == TokenKind::Hint {
             let hint = self.advance();
-            select
-                .hints
-                .extend(parse_hints(hint.text, hint.span.start)?);
+            // A hint is parsed by a parser of its own, which has to stay
+            // within what is left of this one's limits, or nesting hints
+            // inside subqueries would reset them.
+            let depth = self.max_depth.saturating_sub(self.depth);
+            let tree_height = self.max_tree_height.saturating_sub(self.height);
+            let (hints, height) =
+                parse_hints(hint.text, hint.span.start, depth, tree_height)?;
+            self.built(height + 1)?;
+            select.hints.extend(hints);
         }
         select.distinct = self.parse_select_quantifier();
         select.projection = self.parse_projection()?;
@@ -844,14 +850,24 @@ impl Parser<'_> {
 }
 
 /// Parses the hints in a `/*+ ... */` token whose text starts at `offset`.
-fn parse_hints(text: &str, offset: u32) -> PResult<Vec<Hint>> {
+/// The hints are parsed within `max_depth` and `max_tree_height`, and the
+/// height of the tallest tree in them is returned along with them.
+fn parse_hints(
+    text: &str,
+    offset: u32,
+    max_depth: usize,
+    max_tree_height: usize,
+) -> PResult<(Vec<Hint>, usize)> {
     let inner = &text[3..text.len() - 2];
     let shift = |mut e: ParseError| {
         e.span.start += offset + 3;
         e.span.end += offset + 3;
         e
     };
-    let mut parser = Parser::new(inner).map_err(shift)?;
+    let mut parser = Parser::new(inner)
+        .map_err(shift)?
+        .with_max_depth(max_depth)
+        .with_max_tree_height(max_tree_height);
     let mut hints = vec![];
     while !parser.at_eof() {
         let name = parser.parse_ident().map_err(shift)?;
@@ -865,5 +881,5 @@ fn parse_hints(text: &str, offset: u32) -> PResult<Vec<Hint>> {
         hints.push(Hint { name, args });
         parser.eat_op(",");
     }
-    Ok(hints)
+    Ok((hints, parser.height))
 }

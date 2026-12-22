@@ -638,6 +638,8 @@ async fn path_option_is_the_table_location() {
         ("e1", format!("OPTIONS (path '{path}')")),
         ("e2", format!("OPTIONS (PATH '{path}')")),
         ("e3", format!("LOCATION '{path}'")),
+        ("e5", format!("OPTIONS ('path' '{path}')")),
+        ("e6", format!("OPTIONS ('path' = '{path}')")),
     ] {
         run(
             &ctx,
@@ -1313,4 +1315,129 @@ async fn casts_written_as_functions() {
         let err = error(&format!("SELECT {name}(1)")).await;
         assert!(err.contains("Unknown function"), "{name}: {err}");
     }
+}
+
+#[tokio::test]
+async fn temporary_view_does_not_replace_a_table() {
+    let ctx = context().await;
+    run(&ctx, "CREATE TABLE keep USING parquet AS SELECT 1 AS x").await;
+    let err = ctx
+        .spark_sql("CREATE OR REPLACE TEMPORARY VIEW keep AS SELECT 2 AS x")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("cannot replace the table"),
+        "{err}"
+    );
+    let result = run(&ctx, "SELECT x FROM keep").await;
+    assert_eq!(lines(&result)[3], "| 1 |");
+    // A view can be replaced by another one.
+    run(&ctx, "CREATE OR REPLACE TEMPORARY VIEW v AS SELECT 1 AS x").await;
+    run(&ctx, "CREATE OR REPLACE TEMPORARY VIEW v AS SELECT 2 AS x").await;
+    let result = run(&ctx, "SELECT x FROM v").await;
+    assert_eq!(lines(&result)[3], "| 2 |");
+}
+
+#[tokio::test]
+async fn window_functions_are_not_allowed_in_window_specs() {
+    for sql in [
+        "SELECT row_number() OVER w WINDOW w AS (ORDER BY row_number() OVER w)",
+        "SELECT row_number() OVER (ORDER BY row_number() OVER ())",
+        "SELECT count(*) OVER (PARTITION BY count(*) OVER ()) FROM t",
+    ] {
+        let err = error(sql).await;
+        assert!(
+            err.contains("cannot be used in the PARTITION BY"),
+            "{sql}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn qualified_star_puts_the_using_key_first() {
+    let ctx = context().await;
+    run(&ctx, "CREATE TABLE outrows(k INT, a INT) USING parquet").await;
+    run(
+        &ctx,
+        "INSERT INTO outrows SELECT l.* FROM (SELECT 0 AS a, 1 AS k) l \
+         JOIN (SELECT 1 AS k) r USING (k)",
+    )
+    .await;
+    let result = run(&ctx, "SELECT k, a FROM outrows").await;
+    assert_eq!(lines(&result)[3], "| 1 | 0 |");
+    // The other side keeps its own columns, but not the key.
+    let result = run(
+        &ctx,
+        "SELECT r.* FROM (SELECT 0 AS a, 1 AS k) l JOIN (SELECT 1 AS k, 5 AS b) r USING (k)",
+    )
+    .await;
+    assert_eq!(lines(&result)[1], "| b |");
+    // A right join takes the key from the right side.
+    let result = run(
+        &ctx,
+        "SELECT r.* FROM (SELECT 0 AS a, 1 AS k) l RIGHT JOIN (SELECT 1 AS k, 5 AS b) r USING (k)",
+    )
+    .await;
+    assert_eq!(lines(&result)[1], "| k | b |");
+    let result = run(
+        &ctx,
+        "SELECT l.* FROM (SELECT 0 AS a, 1 AS k) l RIGHT JOIN (SELECT 1 AS k, 5 AS b) r USING (k)",
+    )
+    .await;
+    assert_eq!(lines(&result)[1], "| a |");
+}
+
+#[tokio::test]
+async fn like_any_copies_the_value_only_when_it_is_safe() {
+    let result = query(
+        "SELECT count(*) AS n FROM range(1000) \
+         WHERE (CASE WHEN value % 2 = 0 THEN 'ax' ELSE 'bx' END) LIKE ANY ('a_', 'b_')",
+    )
+    .await;
+    assert_eq!(lines(&result)[3], "| 1000 |");
+    // Each pattern would draw its own random number, and miss some rows.
+    let err = error(
+        "SELECT count(*) FROM range(1000) \
+         WHERE (CASE WHEN rand() < 0.5D THEN 'ax' ELSE 'bx' END) LIKE ANY ('a_', 'b_')",
+    )
+    .await;
+    assert!(err.contains("non-deterministic"), "{err}");
+    // One pattern does not copy the value.
+    query("SELECT 'a' LIKE ANY (CASE WHEN rand() < 0.5D THEN 'a' ELSE 'b' END)").await;
+    // The value is not copied into each pattern at every level.
+    let mut sql = "'x'".to_string();
+    for _ in 0..20 {
+        sql = format!("CAST({sql} LIKE ANY ('x', 'y') AS STRING)");
+    }
+    let err = error(&format!("SELECT {sql}")).await;
+    assert!(err.contains("not supported"), "{err}");
+}
+
+#[tokio::test]
+async fn pipe_set_assignments_see_earlier_ones() {
+    let result = query("FROM VALUES (1, 0) AS t(a, b) |> SET a = a + 1, b = a").await;
+    assert_eq!(lines(&result)[3], "| 2 | 2 |");
+}
+
+#[tokio::test]
+async fn rollup_size_is_checked_before_expanding() {
+    let columns = vec!["a"; 10_000].join(", ");
+    let err = error(&format!(
+        "SELECT count(*) FROM VALUES (1) t(a) GROUP BY ROLLUP({columns})"
+    ))
+    .await;
+    assert!(err.contains("grouping sets"), "{err}");
+}
+
+#[tokio::test]
+async fn parenthesized_ordinals_are_ordinals() {
+    let result =
+        query("SELECT x FROM VALUES (1), (2) AS t(x) ORDER BY (1), x DESC LIMIT 1").await;
+    assert_eq!(lines(&result)[3], "| 1 |");
+    let result =
+        query("FROM VALUES (1), (2) AS t(x) |> ORDER BY 1, x DESC |> LIMIT 1").await;
+    assert_eq!(lines(&result)[3], "| 1 |");
+    let result =
+        query("FROM VALUES (2, 1), (1, 2) AS t(x, y) |> ORDER BY (2) DESC").await;
+    assert_eq!(lines(&result)[3], "| 1 | 2 |");
 }
