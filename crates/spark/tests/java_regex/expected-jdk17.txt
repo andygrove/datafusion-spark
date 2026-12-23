@@ -5348,3 +5348,59 @@ i:
 o: NONE
 i: a
 o: NONE
+## counted repeats of nothing
+p: {0}
+i: {0}
+o: 0-0 1-1 2-2 3-3
+p: {1,2}x
+i: x
+o: 0-1
+p: |{0}
+i: a
+o: 0-0 1-1
+p: (|{0})
+i: a
+o: 0-0,0-0 1-1,1-1
+p: {0}{1}
+i: a
+o: 0-0 1-1
+p: {0}?
+i: a
+o: 0-0 1-1
+p: {0}+
+i: a
+o: 0-0 1-1
+p: {0}*
+e: Dangling meta character '*'
+p: {0}??
+e: Dangling meta character '?'
+p: {1
+e: Unclosed counted closure
+p: {1,2
+e: Unclosed counted closure
+p: {x
+e: Illegal repetition
+p: {2,1}
+e: Illegal repetition range
+p: (?){0}
+i: a
+o: 0-0 1-1
+p: (?i){0}a
+i: a
+o: 0-1
+p: (?i)*
+e: Dangling meta character '*'
+p: (?i)?
+e: Dangling meta character '?'
+p: (?:{3})+
+i: a
+o: 0-0 1-1
+p: (?={0})
+i: a
+o: 0-0 1-1
+p: \Q\E{0}
+i: a
+o: 0-0 1-1
+p: a*{3}
+i: a
+o: 0-1 1-1

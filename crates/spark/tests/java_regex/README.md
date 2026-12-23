@@ -49,6 +49,37 @@ The expected files repeat these lines and add `e: <message>` when Java rejects a
 Each match lists the span of group 0, 1, 2, ... as `start-end` in UTF-16 code units, or `_` for a
 group that didn't participate.
 
+## Fuzzing
+
+`cases.txt` only holds cases someone thought of. `fuzz.py` finds the others: it generates random
+patterns from a small grammar that favors the hard parts (zero-width groups, lookarounds,
+backreferences, counted repeats, atomic groups, flags), gets Java's answers from `oracle/Oracle.java`,
+compares them with `JavaRegex`, and shrinks each difference to a small pattern.
+
+```sh
+python3 tests/java_regex/fuzz.py --seed 1 --count 5000
+```
+
+It needs a JDK 17: pass `--java PATH`, set `JAVA17`, or use macOS's `java_home`. The output
+groups the shrunk cases by kind, most serious first, as `p:` and `i:` lines to paste into
+`cases.txt`:
+
+| Kind          | Meaning                                                                 |
+|---------------|-------------------------------------------------------------------------|
+| `panic`       | `JavaRegex` panicked                                                    |
+| `reject`      | Java accepts the pattern and we say it is a syntax error                |
+| `accept`      | Java rejects the pattern and we accept it                               |
+| `run`         | the matches differ                                                      |
+| `groups`      | the matches are the same but their groups differ                        |
+| `unsupported` | Java accepts the pattern and we return `Unsupported` or `Engine`        |
+
+Differences already listed in `KNOWN_DIFFERENCES` are left out, as are two kinds of noise:
+a match that starts inside a surrogate pair, and group differences in a pattern that has one of
+the constructs after which Java keeps groups (`LEFTOVER_CONSTRUCTS` in `../java_regex.rs`). The
+generator is seeded, so a seed always gives the same patterns. To run the comparison by hand,
+point `JAVA_REGEX_FUZZ_EXPECTED` at the file `Oracle.java` wrote and run
+`cargo test -p datafusion-spark --test java_regex fuzz`.
+
 ## Tables
 
 `oracle/Tables.java` generates `src/java_regex/tables.rs` the same way, by probing the JVM's `Pattern` and

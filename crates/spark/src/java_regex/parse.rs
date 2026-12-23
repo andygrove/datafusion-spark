@@ -499,16 +499,13 @@ impl Parser<'_> {
                         ix = next;
                         children.push(last);
                     }
-                    None => self.no_quantifier(ix)?,
+                    None => ix = self.after_nothing(ix)?.0,
                 }
                 continue;
             }
             let (next, piece) = match self.parse_atom(ix, depth)? {
                 (next, Some((atom, kind))) => self.parse_quantifier(next, atom, kind)?,
-                (next, None) => {
-                    self.no_quantifier(next)?;
-                    (next, Node::Empty)
-                }
+                (next, None) => self.after_nothing(next)?,
             };
             ix = next;
             match piece {
@@ -525,6 +522,17 @@ impl Parser<'_> {
                 _ => Node::Concat(children),
             },
         ))
+    }
+
+    /// What follows something that can't be repeated, like `(?i)`: Java accepts a counted
+    /// repeat there, and ignores it, but rejects the other quantifiers.
+    fn after_nothing(&mut self, ix: usize) -> Result<(usize, Node)> {
+        let at = self.skip_space_and_empty_quotes(ix);
+        if self.byte(at) == Some(b'{') {
+            return self.parse_quantifier(ix, Node::Empty, AtomKind::Other);
+        }
+        self.no_quantifier(ix)?;
+        Ok((ix, Node::Empty))
     }
 
     /// Fails if a quantifier follows something that can't be repeated, like `(?i)`.
@@ -760,7 +768,9 @@ impl Parser<'_> {
             '*' | '+' | '?' => {
                 return Err(error(ix, &format!("Dangling meta character '{c}'")));
             }
-            '{' => return Err(error(ix, "Illegal repetition")),
+            // A counted repeat of nothing is accepted, and matches empty. `after_nothing`
+            // reads the braces, and rejects them if they aren't a counted repeat.
+            '{' => return Ok((ix, None)),
             c => (next, self.literal(c)),
         };
         Ok((next, Some((node, AtomKind::Other))))

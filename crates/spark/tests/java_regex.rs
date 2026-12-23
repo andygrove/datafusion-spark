@@ -9,7 +9,7 @@
 //! test runs the same cases through `JavaRegex`, iterating matches the way
 //! `java.util.regex.Matcher.find()` does, and reports every difference.
 
-use datafusion_spark::java_regex::JavaRegex;
+use datafusion_spark::java_regex::{Error, JavaRegex};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -31,6 +31,12 @@ const LEFTOVER_CAPTURES: &str = "Java keeps the groups set in an atomic group, a
      repeat or a negative lookaround after backtracking past it";
 const TRAILING_INTERSECTION: &str =
     "a trailing `&&` before the `]` drops part of the class in Java, or throws";
+
+/// Constructs after which Java keeps groups that we don't, see `LEFTOVER_CAPTURES`,
+/// `LOOKBEHIND_SHORTEST` and `LOOKBEHIND_GROUPS`. The fuzzer doesn't report differences in the
+/// groups of a pattern with one of them.
+const LEFTOVER_CONSTRUCTS: &[&str] =
+    &["(?!", "(?<!", "(?<=", "(?>", "*+", "++", "?+", "}+"];
 
 /// Groups nested 65 deep, deeper than fancy-regex allows.
 const DEEP: &str = "(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))";
@@ -171,6 +177,49 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// The spans of the matches in an answer, without those of the groups.
+fn match_spans(answer: &str) -> Vec<&str> {
+    answer
+        .split(' ')
+        .map(|m| m.split(',').next().unwrap_or(""))
+        .collect()
+}
+
+/// Whether `want`, Java's answer for `text`, has a position in the middle of a surrogate pair.
+fn splits_pair(text: &str, want: &str) -> bool {
+    let mut inside = std::collections::HashSet::new();
+    let mut at = 0;
+    for c in text.chars() {
+        if c.len_utf16() == 2 {
+            inside.insert(at + 1);
+        }
+        at += c.len_utf16();
+    }
+    !inside.is_empty()
+        && want
+            .split([' ', ',', '-'])
+            .filter_map(|n| n.parse::<usize>().ok())
+            .any(|n| inside.contains(&n))
+}
+
+/// The inverse of `unescape`.
+fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{C}' => out.push_str("\\f"),
+            '\0' => out.push_str("\\0"),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            c => write!(out, "\\u{{{:X}}}", c as u32).unwrap(),
+        }
+    }
+    out
+}
+
 /// Converts a UTF-8 byte offset into a UTF-16 code unit offset, which is how
 /// Java reports positions.
 fn utf16_offset(text: &str, byte: usize) -> usize {
@@ -209,11 +258,15 @@ fn run(re: &JavaRegex, text: &str) -> String {
     }
 }
 
-fn check(expected: &str) {
+/// Compares every case in `expected` with `JavaRegex`. With `fuzz`, a known difference that no
+/// longer occurs isn't an error, and a report lists the shortest patterns first.
+fn check(expected: &str, fuzz: bool) {
     let cases = parse_expected(expected);
     // section -> (checks, failures)
     let mut summary: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    let mut report = String::new();
+    let mut report: Vec<String> = Vec::new();
+    // the differing cases, as case-file lines, for `fuzz.py` to shrink
+    let mut differing = String::new();
     let mut skipped = 0;
     let mut known_seen = vec![false; KNOWN_DIFFERENCES.len()];
     let mut is_known = |pattern: &str, input: Option<&str>| -> bool {
@@ -230,30 +283,47 @@ fn check(expected: &str) {
     };
     for case in &cases {
         let entry = summary.entry(&case.section).or_default();
-        let built = JavaRegex::new(&case.pattern);
+        let built = match catch(|| JavaRegex::new(&case.pattern)) {
+            Ok(built) => built,
+            Err(panic) => {
+                entry.0 += 1;
+                entry.1 += 1;
+                report.push(format!(
+                    "[{}] {:?}: panicked while compiling: {panic}",
+                    case.section, case.pattern
+                ));
+                writeln!(differing, "k: panic\np: {}", case.pattern).unwrap();
+                continue;
+            }
+        };
         match (&case.inputs, built) {
             (None, Ok(_)) if is_known(&case.pattern, None) => entry.0 += 1,
             (Some(_), Err(_)) if is_known(&case.pattern, None) => entry.0 += 1,
             (None, Ok(_)) => {
                 entry.0 += 1;
                 entry.1 += 1;
-                writeln!(
-                    report,
+                report.push(format!(
                     "[{}] {:?}: Java rejects, we accept",
                     case.section, case.pattern
-                )
-                .unwrap();
+                ));
+                writeln!(differing, "k: accept\np: {}", case.pattern).unwrap();
             }
             (None, Err(_)) => entry.0 += 1,
             (Some(_), Err(e)) => {
                 entry.0 += 1;
                 entry.1 += 1;
-                writeln!(
-                    report,
+                report.push(format!(
                     "[{}] {:?}: Java accepts, we reject: {e}",
                     case.section, case.pattern
-                )
-                .unwrap();
+                ));
+                // an engine failure or an unsupported feature is a limit, where a syntax error
+                // is Java's own rule applied wrongly
+                let kind = if matches!(e, Error::Syntax { .. }) {
+                    "reject"
+                } else {
+                    "unsupported"
+                };
+                writeln!(differing, "k: {kind}\np: {}", case.pattern).unwrap();
             }
             (Some(inputs), Ok(re)) => {
                 if inputs.is_empty() {
@@ -265,14 +335,45 @@ fn check(expected: &str) {
                         skipped += 1;
                         continue;
                     }
+                    if fuzz
+                        && (splits_pair(input, want)
+                            || (input.chars().any(|c| c.len_utf16() == 2)
+                                && (case.pattern.contains("(?<=")
+                                    || case.pattern.contains("(?<!"))))
+                    {
+                        // see `UTF16_POSITION`
+                        skipped += 1;
+                        continue;
+                    }
                     entry.0 += 1;
-                    let got = run(&re, input);
+                    let got = catch(|| run(&re, input))
+                        .unwrap_or_else(|panic| format!("PANIC {panic}"));
+                    if fuzz
+                        && match_spans(&got) == match_spans(want)
+                        && LEFTOVER_CONSTRUCTS.iter().any(|c| case.pattern.contains(c))
+                    {
+                        // only the groups differ, in a way `LEFTOVER_CAPTURES` and
+                        // `LOOKBEHIND_SHORTEST` describe
+                        skipped += 1;
+                        continue;
+                    }
                     if &got != want && !is_known(&case.pattern, Some(input)) {
                         entry.1 += 1;
-                        writeln!(
-                            report,
+                        report.push(format!(
                             "[{}] {:?} on {:?}: want {want}, got {got}",
                             case.section, case.pattern, input
+                        ));
+                        // a difference in the spans of the whole matches matters most
+                        let kind = if match_spans(&got) == match_spans(want) {
+                            "groups"
+                        } else {
+                            "run"
+                        };
+                        writeln!(
+                            differing,
+                            "k: {kind}\np: {}\ni: {}",
+                            case.pattern,
+                            escape(input)
                         )
                         .unwrap();
                     }
@@ -280,22 +381,42 @@ fn check(expected: &str) {
             }
         }
     }
-    for (seen, (pattern, input, _)) in known_seen.iter().zip(KNOWN_DIFFERENCES) {
-        if !seen {
-            writeln!(
-                report,
-                "known difference no longer occurs: {pattern:?} on {input:?}"
-            )
-            .unwrap();
+    let mut stale = 0;
+    if !fuzz {
+        for (seen, (pattern, input, _)) in known_seen.iter().zip(KNOWN_DIFFERENCES) {
+            if !seen {
+                stale += 1;
+                report.push(format!(
+                    "known difference no longer occurs: {pattern:?} on {input:?}"
+                ));
+            }
         }
     }
-    let stale = known_seen.iter().filter(|seen| !**seen).count();
     let failures: usize = summary.values().map(|s| s.1).sum::<usize>() + stale;
     let total: usize = summary.values().map(|s| s.0).sum();
     let mut table = String::new();
-    for (section, (n, f)) in &summary {
-        writeln!(table, "  {section:<32} {f:>4} / {n:<4} differ").unwrap();
+    if !fuzz {
+        for (section, (n, f)) in &summary {
+            writeln!(table, "  {section:<32} {f:>4} / {n:<4} differ").unwrap();
+        }
     }
+    if let Ok(path) = std::env::var("JAVA_REGEX_FUZZ_DIFFS") {
+        std::fs::write(path, &differing).unwrap();
+    }
+    if fuzz {
+        // the shortest patterns are the easiest to read
+        report.sort_by_key(|line| line.len());
+        let limit: usize = std::env::var("JAVA_REGEX_FUZZ_REPORT")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(60);
+        if report.len() > limit {
+            let more = report.len() - limit;
+            report.truncate(limit);
+            report.push(format!("... and {more} more"));
+        }
+    }
+    let report = report.join("\n");
     assert!(
         failures == 0,
         "{failures} of {total} checks differ from Java, besides {} known differences \
@@ -304,7 +425,30 @@ fn check(expected: &str) {
     );
 }
 
+/// Runs `f`, returning the message of a panic instead of unwinding.
+fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string())
+    })
+}
+
 #[test]
 fn java_17() {
-    check(include_str!("java_regex/expected-jdk17.txt"));
+    check(include_str!("java_regex/expected-jdk17.txt"), false);
+}
+
+/// Random patterns from `tests/java_regex/fuzz.py`, compared with the JVM's answers. Does
+/// nothing unless `JAVA_REGEX_FUZZ_EXPECTED` names the file `Oracle.java` wrote, which
+/// `fuzz.py` sets up, see `tests/java_regex/README.md`.
+#[test]
+fn fuzz() {
+    let Ok(path) = std::env::var("JAVA_REGEX_FUZZ_EXPECTED") else {
+        return;
+    };
+    let expected = std::fs::read_to_string(&path).unwrap();
+    check(&expected, true);
 }
