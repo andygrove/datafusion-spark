@@ -3214,3 +3214,382 @@ p: (?<=b(a){0,3}?)x
 i: baaax
 p: (?<=b(a)(a)??)x
 i: baax
+
+## zero-width group under {0} next to a lookahead
+p: (a){0}(?=b)
+i: b
+p: (?=(a){0})
+i:
+p: (a|b){0}(?=)
+i:
+p: (?:(a)){0}(?=)
+i:
+p: (a){0}(b)
+i: b
+p: (a){0}(?=b)(b)
+i: b
+
+## zero-width groups repeated, with a fixed count or a lookaround in the body
+p: (a{0})*
+i:
+p: (^{2})*
+i:
+p: ((?:){5})*
+i:
+p: ((){0})*(y)
+i: y
+p: (\b{1})*(y)
+i: y
+p: ((?!a|b))*
+i:
+p: ((?<!a|b))*
+i:
+p: ((?=a*))*
+i:
+p: ((?=a|b))*
+i:
+p: (a{2}|)*
+i:
+
+## lookbehind length with a counted repeat after a repeat
+p: (?<=a+k{2})x
+i: akkx
+i: x
+p: (?<=a*k{1})x
+i: akx
+p: (?<=\p{L}+k{0,2})x
+i: akx
+p: (?<=(?:a+)k{1,2})x
+i: akx
+p: (?<=a+k{0})x
+i: ax
+p: (?<=a+k?)x
+i: akx
+p: (?<=a+k*)x
+i: akx
+p: (?<=a+k+)x
+i: akx
+p: (?<=a+k??)x
+i: akx
+p: (?<=a*k?+)x
+i: akx
+p: (?<=(?:a+)k??)x
+i: akx
+p: (?<=a+k*?)x
+i: akx
+p: (?<=a+k++)x
+i: akx
+
+## lookbehind length with atomic groups
+p: (?<=(?>k|kk){1,3})x
+i: kkx
+p: (?<=(?>k|)*)x
+i: kkx
+p: (?<=(?>|)*)x
+i: x
+p: (?<=a+b(?>kk|k)*)x
+i: abkx
+p: (?<=(?>b|c)k*?)x
+i: bkx
+p: (?<=(?>b|c)k++)x
+i: bkx
+p: (?<=(?>b|c)(?>k)*)x
+i: bkx
+p: (?<=(?>b|c)(?:k|)*+)x
+i: bkx
+p: (?<=(?:b|c)k*?)x
+i: bkx
+p: (?<=(?:b|c)k++)x
+i: bkx
+p: (?<=(?>k)*)x
+i: kkx
+p: (?<=(?>kk)*)x
+i: kkx
+p: (?<=(?>k|kk)*)x
+i: kkx
+
+## repeats inside a lookahead inside a lookbehind
+p: (?<=(?=(|)*)a)x
+i: ax
+p: (?<=(?!(?:|)*)a)x
+i: ax
+p: (?<!(?=(|)+))
+i: a
+p: (?<=(?=(|)?)a)x
+i: ax
+p: (?<=(?=a*)a)x
+i: ax
+
+## a backreference to the group being repeated
+p: ((?!\1)){2}
+i:
+p: ((?!\1)){1}
+i:
+p: ((?!\1))?
+i:
+p: ((?=\1))*
+i:
+p: ((?!\1))+
+i:
+
+## zero-width group under a lazy repeat
+p: ()*?\1x
+i: x
+p: ()??\1x
+i: x
+p: ()+?\1x
+i: x
+p: ()*\1x
+i: x
+p: ()?\1x
+i: x
+p: (){0,3}?\1x
+i: x
+
+## lookbehind lengths, counted repeats and atomic groups, round 3
+p: (?<=a+k{0,1})x
+i: akx
+p: (?<=a+k{1,1})x
+i: akx
+p: (?<=a+k{0,1}?)x
+i: akx
+p: (?<=a+k{0,})x
+i: akx
+p: (?<=a+k{1,})x
+i: akx
+p: (?<=a{1,})x
+i: akx
+p: (?<=a{0,})x
+i: akx
+p: (?<=a{2,}?)x
+i: akx
+p: (?<=ak{2})x
+i: akkx
+p: (?<=a+k{2}?)x
+i: akkx
+p: (?<=a+k{2}+)x
+i: akkx
+p: (?<=a+(?:k){2})x
+i: akkx
+p: (?<=a+(?:k|j){2})x
+i: akkx
+p: (?<=a+(?:k)?)x
+i: akkx
+p: (?<=a+(?:k)*)x
+i: akkx
+p: (?<=a+(?:k)+)x
+i: akkx
+p: (?<=a+(?:k)??)x
+i: akkx
+p: (?<=a+(?:k)*?)x
+i: akkx
+p: (?<=a+(?:k)?+)x
+i: akkx
+p: (?<=a+(?:k){0,1})x
+i: akkx
+p: (?<=a+(?:k)*+)x
+i: akkx
+p: (?<=a+(k)*?)x
+i: akkx
+p: (?<=a+(k)??)x
+i: akkx
+p: (?<=a+(k)?+)x
+i: akkx
+p: (?<=a+(?:kk)?)x
+i: akkx
+p: (?<=a+(?:kk)??)x
+i: akkx
+p: (?<=a+(?:kk)?+)x
+i: akkx
+p: (?<=a+k?k?)x
+i: akkx
+p: (?<=a+k??k??)x
+i: akkx
+p: (?<=a+(?:k|j)?)x
+i: akkx
+p: (?<=a+(?:k|j)??)x
+i: akkx
+## zero-width groups under repeats, round 3
+p: (^{2,})*
+i:
+p: (^{1,})*
+i:
+p: (^{0,3})*
+i:
+p: (^{1,3})*
+i:
+p: (^{0,1})*
+i:
+p: (^?)*
+i:
+p: (^*)*
+i:
+p: (^+)*
+i:
+p: (^{1,1}|^)*
+i:
+p: (^|^)*
+i:
+p: ((?=a)|^)*
+i:
+p: (^|(?=a))*
+i:
+p: (^|(?=a*))*
+i:
+p: ((?=a*)|^)*
+i:
+p: (^(?=a?))*
+i:
+p: (^(?=a|b))*
+i:
+p: (^(?!a|b))*
+i:
+p: ((?!a?)^)*
+i:
+p: (^(?<=a|b))*
+i:
+p: (^{2}|^)*
+i:
+p: (^{2}^?)*
+i:
+p: (^{2}^*)*
+i:
+p: (^^{2})*
+i:
+p: (^{2}^{3})*
+i:
+p: ((?:^{2}){3})*
+i:
+p: ((?:^{2})?)*
+i:
+p: ((?:^{2}){0,3})*
+i:
+p: ((?:^{2}){3,})*
+i:
+p: ((?:^|^))*
+i:
+p: ((?:^|^){2})*
+i:
+p: ((?:^|^)+)*
+i:
+p: (^{2}){3}
+i:
+p: (^{2})+
+i:
+p: (^{2})?
+i:
+p: (^{2}){0,1}
+i:
+p: (^{2}){1,}
+i:
+p: (^|^)+
+i:
+p: (^|^){2}
+i:
+p: (^|^)?
+i:
+p: (^|^){0,3}
+i:
+p: (^?)?
+i:
+p: (^?){2}
+i:
+p: (^?)+
+i:
+p: (^{0,3}){2}
+i:
+p: (^{0,3})+
+i:
+p: (^{0,3}){0,3}
+i:
+## groups that refer to themselves under repeats
+p: ((?!\1)){2}
+i:
+i: a
+p: ((?!\1)){3}
+i:
+i: a
+p: ((?!\1)){2,3}
+i:
+i: a
+p: ((?!\1)){0,2}
+i:
+i: a
+p: ((?!\1)){1,2}
+i:
+i: a
+p: ((?!\1)){2,}
+i:
+i: a
+p: ((?!\1)){1,}
+i:
+i: a
+p: ((?!\1))*
+i:
+i: a
+p: ((?!\1)){0}
+i:
+i: a
+p: (?:(?!\1)(a)?){2}
+i:
+i: a
+p: (?:(?!\2)(a)?(b)?){2}
+i:
+i: a
+p: ((?!\2)(a)?){2}
+i:
+i: a
+p: ((?!\1)){2}\1
+i:
+i: a
+p: ((?!\2)()){2}
+i:
+i: a
+p: (()(?!\2)){2}
+i:
+i: a
+p: (()(?!\1)){2}
+i:
+i: a
+p: ((?!\1)){2}?
+i:
+i: a
+p: ((?!\1)){2}+
+i:
+i: a
+p: (?:(?!\1)(?:(a)?)){2}
+i:
+i: a
+p: (?:(?!\1)){2}(a)
+i:
+i: a
+p: (a)(?:(?!\1)){2}
+i:
+i: a
+p: (a)((?!\1)){2}
+i:
+i: a
+p: (?:(a)|(?!\1)){2}
+i:
+i: a
+p: (?:(?!\1)|(a)){2}
+i:
+i: a
+p: ((?<!\1)){2}
+i:
+i: a
+p: ((?=\1)){2}
+i:
+i: a
+p: ((?=\1)|){2}
+i:
+i: a
+p: (?<n>(?!\k<n>)){2}
+i:
+i: a
+p: (?:(?<n>)(?!\k<n>)){2}
+i:
+i: a
+p: (?:(?!\1)(?<n>)){2}
+i:
+i: a

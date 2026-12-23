@@ -147,21 +147,35 @@ impl Lengths {
         self.max = self.max.wrapping_add(length);
     }
 
+    /// Adds an alternation. In an atomic group, Java goes on counting `max` from the
+    /// longest branch, and doesn't treat the length as varying.
+    fn add_alternation(&mut self, nodes: &[Node], atomic: bool) {
+        let branches: Vec<Lengths> = nodes.iter().map(Lengths::of).collect();
+        self.valid &= branches.iter().all(|b| b.valid);
+        let longest = branches.iter().map(|b| b.total).max().unwrap_or(0);
+        self.total = self.total.wrapping_add(longest);
+        if atomic {
+            self.max = self.max.wrapping_add(longest);
+        } else {
+            self.max = 0;
+            self.fixed = false;
+        }
+    }
+
     fn add(&mut self, node: &Node) {
         match node {
             Node::Char(_) | Node::Class(_) => self.add_length(1),
             Node::LineBreak => self.add_length(2),
             Node::Backref { .. } => self.valid = false,
-            Node::Group(node) | Node::Atomic(node) => self.add(node),
+            Node::Group(node) => self.add(node),
+            // An alternation directly in an atomic group doesn't end the count of `max` or
+            // make the length vary, as far as Java is concerned.
+            Node::Atomic(node) => match &**node {
+                Node::Alt(nodes) => self.add_alternation(nodes, true),
+                node => self.add(node),
+            },
             Node::Concat(nodes) => nodes.iter().for_each(|node| self.add(node)),
-            Node::Alt(nodes) => {
-                let branches: Vec<Lengths> = nodes.iter().map(Lengths::of).collect();
-                self.valid &= branches.iter().all(|b| b.valid);
-                let longest = branches.iter().map(|b| b.total).max().unwrap_or(0);
-                self.total = self.total.wrapping_add(longest);
-                self.max = 0;
-                self.fixed = false;
-            }
+            Node::Alt(nodes) => self.add_alternation(nodes, false),
             Node::Repeat {
                 node,
                 lo,
@@ -173,9 +187,12 @@ impl Lengths {
                 let count = i32::try_from(*hi).unwrap_or(i32::MAX);
                 let body = Lengths::of(node);
                 if node.is_single_char() && !of_group {
-                    // a lazy or possessive repeat checks for overflow like a group does
+                    // A repeat checks for overflow like a group does, unless it is `?` or
+                    // greedy and written with `*`, `+` or `{n,}`.
                     let max = self.max.wrapping_add(count);
-                    self.valid &= (*greedy && !possessive) || max >= self.max;
+                    let checked = (*lo, *hi) != (0, 1)
+                        && (!*greedy || *possessive || *hi != usize::MAX);
+                    self.valid &= !checked || max >= self.max;
                     self.total = self.total.wrapping_add(count);
                     self.max = max;
                 } else if (*lo, *hi) == (0, 1) {
@@ -539,7 +556,10 @@ impl Parser<'_> {
             Some(b'{') => self.parse_braces(ix)?,
             _ => return Ok((ix, atom)),
         };
-        self.branches_and_repeats += 1;
+        // Java doesn't count a repeat with a fixed number of iterations as complex
+        if lo != hi {
+            self.branches_and_repeats += 1;
+        }
         let ix = self.skip_space_and_empty_quotes(ix);
         let (mut ix, greedy, possessive) = match self.byte(ix) {
             Some(b'?') => (ix + 1, false, false),
@@ -558,7 +578,11 @@ impl Parser<'_> {
         }
         self.no_quantifier(ix)?;
         let of_group = kind != AtomKind::Other;
-        let node = if atom.is_zero_width() {
+        let zero_width = atom.is_zero_width();
+        // Java runs a zero-width group a second time when the repeat needs two iterations,
+        // and the second one sees the groups the first one set. Only a repeat can do that.
+        let sees_own_groups = zero_width && lo >= 2 && self.refers_to_own_groups(&atom);
+        let node = if zero_width && !sees_own_groups {
             // A zero-width expression matches the same however often it is repeated, so the
             // repeat goes away. Java still checks it in a lookbehind, where a repeated
             // group needs a body of fixed length unless it is possessive.
@@ -568,30 +592,28 @@ impl Parser<'_> {
             }
             match (atom, lo, hi) {
                 (Node::Empty, ..) => Node::Empty,
-                // Java doesn't run an atom repeated zero times, but a group in it still
-                // counts in the numbering, and stays unset.
-                (atom, _, 0) if atom.has_group() => Node::Alt(vec![
-                    Node::Empty,
-                    Node::Concat(vec![
-                        Node::Look(Look::AheadNeg, Box::new(Node::Empty)),
-                        atom,
-                    ]),
-                ]),
-                (_, _, 0) => Node::Empty,
-                (atom, 0, _) if !greedy => Node::Alt(vec![Node::Empty, atom]),
-                // Java runs a capturing group that may repeat more than once, but doesn't
-                // set it
+                (atom, _, 0) => Self::repeated_zero_times(atom),
+                // Java runs a capturing group that may repeat more than once, lazily or not,
+                // but doesn't set it
                 (Node::Group(body), 0, 2..)
                     if kind == AtomKind::Capture { complex: false } && !possessive =>
                 {
+                    let body = Node::Alt(if greedy {
+                        vec![*body, Node::Empty]
+                    } else {
+                        vec![Node::Empty, *body]
+                    });
                     Node::Concat(vec![
                         Node::Alt(vec![Node::Group(Box::new(never())), Node::Empty]),
-                        Node::Alt(vec![*body, Node::Empty]),
+                        body,
                     ])
                 }
+                (atom, 0, _) if !greedy => Node::Alt(vec![Node::Empty, atom]),
                 (atom, 0, _) => Node::Alt(vec![atom, Node::Empty]),
                 (atom, ..) => atom,
             }
+        } else if hi == 0 {
+            Self::repeated_zero_times(atom)
         } else {
             // Java doesn't backtrack into a body with a fixed length, which only makes a
             // difference with `\R`. An optional group is an alternation, which does.
@@ -617,6 +639,36 @@ impl Parser<'_> {
             node
         };
         Ok((ix, node))
+    }
+
+    /// An atom repeated zero times. Java doesn't run it, but a group in it still counts in
+    /// the numbering, and stays unset. That needs an alternative that never matches, as
+    /// fancy-regex can set a group in a repeat of zero iterations once the pattern needs
+    /// its VM.
+    fn repeated_zero_times(atom: Node) -> Node {
+        if !atom.has_group() {
+            return Node::Empty;
+        }
+        Node::Alt(vec![
+            Node::Empty,
+            Node::Concat(vec![
+                Node::Look(Look::AheadNeg, Box::new(Node::Empty)),
+                atom,
+            ]),
+        ])
+    }
+
+    /// Whether `atom`, which was just parsed, has a backreference to a group in it.
+    fn refers_to_own_groups(&self, atom: &Node) -> bool {
+        let count = std::cell::Cell::new(0);
+        atom.any(&|n| {
+            count.set(count.get() + usize::from(matches!(n, Node::Group(_))));
+            false
+        });
+        let first = self.groups - count.get();
+        atom.any(&|n| {
+            matches!(n, Node::Backref { group, .. } if *group > first && *group <= self.groups)
+        })
     }
 
     /// Parses `{n}`, `{n,}` or `{n,m}` starting at the `{`.
@@ -780,6 +832,12 @@ impl Parser<'_> {
             return Err(error(end, "Unclosed group"));
         }
         self.flags = saved_flags;
+        if matches!(kind, Kind::Look(_)) {
+            // Java ignores what is inside a lookaround when it looks at the groups and
+            // repeats around it
+            self.unbounded_repeats = unbounded_repeats;
+            self.branches_and_repeats = branches_and_repeats;
+        }
         let node = match kind {
             Kind::Capture(_) => (
                 Node::Group(Box::new(child)),
