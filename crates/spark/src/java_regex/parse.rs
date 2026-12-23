@@ -20,6 +20,10 @@ type Result<T> = std::result::Result<T, Error>;
 /// How deeply groups and classes may nest. Java allows more, but fancy-regex doesn't.
 const MAX_DEPTH: usize = 64;
 
+/// The longest lookbehind. fancy-regex takes far too long to compile a much longer one, such as
+/// `(?<=a{0,1000000000})`.
+const MAX_LOOKBEHIND: usize = 100_000;
+
 const CASE_INSENSITIVE: u32 = 1;
 const MULTILINE: u32 = 1 << 1;
 const DOTALL: u32 = 1 << 2;
@@ -54,8 +58,6 @@ pub(crate) fn parse(re: &str) -> Result<Parsed> {
         groups: 0,
         group_names: HashMap::new(),
         backref_case: None,
-        unbounded_repeats: 0,
-        branches_and_repeats: 0,
     };
     let (ix, node) = p.parse_alt(0, 0)?;
     if ix < re.len() {
@@ -110,164 +112,6 @@ fn resolve_backrefs(node: &mut Node, groups: usize) {
     }
 }
 
-/// What Java works out about the length of a pattern, which decides whether a lookbehind
-/// has "an obvious maximum length", and whether a repeat backtracks into its body.
-///
-/// The rules were found by testing. Java adds up the maximum length in 32-bit arithmetic
-/// that wraps around, and only a repeat of a group checks it for overflow. So `(?:abc)*`,
-/// with a maximum of `3 * i32::MAX`, has an obvious maximum length and `(?:ab)*` doesn't.
-#[derive(Debug, Clone, Copy)]
-struct Lengths {
-    /// The maximum length.
-    total: i32,
-    /// The maximum length since the last alternation or optional group, as Java checks what
-    /// follows those on its own.
-    max: i32,
-    /// Whether the maximum length is known.
-    valid: bool,
-    /// Whether the pattern always matches the same number of characters, as far as Java can
-    /// tell. Java counts `\R` as fixed, though it matches one or two characters.
-    fixed: bool,
-}
-
-impl Lengths {
-    fn of(node: &Node) -> Self {
-        let mut lengths = Lengths {
-            total: 0,
-            max: 0,
-            valid: true,
-            fixed: true,
-        };
-        lengths.add(node);
-        lengths
-    }
-
-    fn add_length(&mut self, length: i32) {
-        self.total = self.total.wrapping_add(length);
-        self.max = self.max.wrapping_add(length);
-    }
-
-    /// Adds an alternation. In an atomic group, Java goes on counting `max` from the
-    /// longest branch, and doesn't treat the length as varying.
-    fn add_alternation(&mut self, nodes: &[Node], atomic: bool) {
-        let branches: Vec<Lengths> = nodes.iter().map(Lengths::of).collect();
-        self.valid &= branches.iter().all(|b| b.valid);
-        let longest = branches.iter().map(|b| b.total).max().unwrap_or(0);
-        self.total = self.total.wrapping_add(longest);
-        if atomic {
-            self.max = self.max.wrapping_add(longest);
-        } else {
-            self.max = 0;
-            self.fixed = false;
-        }
-    }
-
-    fn add(&mut self, node: &Node) {
-        match node {
-            Node::Char(_) | Node::Class(_) => self.add_length(1),
-            Node::LineBreak => self.add_length(2),
-            Node::Backref { .. } => self.valid = false,
-            Node::Group(node) => self.add(node),
-            // An alternation directly in an atomic group doesn't end the count of `max` or
-            // make the length vary, as far as Java is concerned.
-            Node::Atomic(node) => match &**node {
-                Node::Alt(nodes) => self.add_alternation(nodes, true),
-                node => self.add(node),
-            },
-            Node::Concat(nodes) => nodes.iter().for_each(|node| self.add(node)),
-            Node::Alt(nodes) => self.add_alternation(nodes, false),
-            Node::Repeat {
-                node,
-                lo,
-                hi,
-                greedy,
-                possessive,
-                of_group,
-            } => {
-                let count = i32::try_from(*hi).unwrap_or(i32::MAX);
-                let body = Lengths::of(node);
-                if node.is_single_char() && !of_group {
-                    // A repeat checks for overflow like a group does, unless it is `?` or
-                    // greedy and written with `*`, `+` or `{n,}`.
-                    let max = self.max.wrapping_add(count);
-                    let checked = (*lo, *hi) != (0, 1)
-                        && (!*greedy || *possessive || *hi != usize::MAX);
-                    self.valid &= !checked || max >= self.max;
-                    self.total = self.total.wrapping_add(count);
-                    self.max = max;
-                } else if (*lo, *hi) == (0, 1) {
-                    self.valid &= body.valid;
-                    if *of_group {
-                        // an optional group is an alternation for Java
-                        self.total = self.total.wrapping_add(body.total.max(0));
-                        self.max = 0;
-                    } else {
-                        self.add_length(body.total);
-                    }
-                } else {
-                    // A possessive repeat doesn't need a body of fixed length.
-                    let max = self.max.wrapping_add(body.total.wrapping_mul(count));
-                    self.valid &=
-                        body.valid && (body.fixed || *possessive) && max >= self.max;
-                    self.max = max;
-                    self.total = self.total.wrapping_add(body.total.wrapping_mul(count));
-                }
-                self.fixed &= body.fixed && lo == hi;
-            }
-            // a lookaround inside matches nothing, so it doesn't add to the length
-            Node::Empty | Node::Look(..) | Node::Assertion(_) => {}
-        }
-    }
-}
-
-/// A lookbehind, which Java runs from the shortest length to its maximum length. When the
-/// maximum has wrapped around to `i32::MIN + k`, Java's search only reaches back when it is
-/// at least `k` UTF-16 units into the text, here approximated by `k` characters.
-fn lookbehind(
-    ix: usize,
-    look: Look,
-    child: Node,
-    has_unbounded_repeat: bool,
-) -> Result<Node> {
-    let lengths = Lengths::of(&child);
-    if !lengths.valid || has_unbounded_repeat {
-        return Err(error(
-            ix,
-            "Look-behind group does not have an obvious maximum length",
-        ));
-    }
-    let node = Node::Look(look, Box::new(child));
-    if lengths.total >= 0 {
-        return Ok(node);
-    }
-    let k = i64::from(lengths.total) - i64::from(i32::MIN);
-    // no text is that long
-    if k >= 1 << 30 {
-        return Ok(match look {
-            Look::BehindNeg => Node::Empty,
-            _ => never(),
-        });
-    }
-    if k == 0 {
-        return Ok(node);
-    }
-    let far_enough = Node::Repeat {
-        node: Box::new(Node::Class(CharSet::from_range(0, 0x10FFFF))),
-        lo: k as usize,
-        hi: k as usize,
-        greedy: true,
-        possessive: false,
-        of_group: false,
-    };
-    Ok(match look {
-        Look::BehindNeg => Node::Alt(vec![
-            Node::Look(Look::BehindNeg, Box::new(far_enough)),
-            node,
-        ]),
-        _ => Node::Concat(vec![Node::Look(Look::Behind, Box::new(far_enough)), node]),
-    })
-}
-
 struct Parser<'a> {
     re: &'a str,
     flags: u32,
@@ -275,11 +119,6 @@ struct Parser<'a> {
     groups: usize,
     group_names: HashMap<String, usize>,
     backref_case: Option<BackrefCase>,
-    /// Repeats of a zero-width group that Java rejects in a lookbehind, which are dropped
-    /// from the tree.
-    unbounded_repeats: usize,
-    /// Alternations and quantifiers parsed so far.
-    branches_and_repeats: usize,
 }
 
 /// One item of a character class.
@@ -287,18 +126,6 @@ enum ClassItem {
     /// A code point, which can be a lone surrogate.
     Char(u32),
     Set(CharSet),
-}
-
-/// How an atom was written, which matters when it is repeated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AtomKind {
-    /// A capturing group. `complex` is whether it contains an alternation or a quantifier.
-    Capture {
-        complex: bool,
-    },
-    /// Any other group.
-    Group,
-    Other,
 }
 
 impl Parser<'_> {
@@ -468,7 +295,6 @@ impl Parser<'_> {
         if self.byte(ix) != Some(b'|') {
             return Ok((ix, first));
         }
-        self.branches_and_repeats += 1;
         let mut branches = vec![first];
         while self.byte(ix) == Some(b'|') {
             let (next, branch) = self.parse_seq(ix + 1, depth)?;
@@ -494,8 +320,7 @@ impl Parser<'_> {
                 ix = next;
                 match children.pop() {
                     Some(last) => {
-                        let (next, last) =
-                            self.parse_quantifier(ix, last, AtomKind::Other)?;
+                        let (next, last) = self.parse_quantifier(ix, last)?;
                         ix = next;
                         children.push(last);
                     }
@@ -504,7 +329,7 @@ impl Parser<'_> {
                 continue;
             }
             let (next, piece) = match self.parse_atom(ix, depth)? {
-                (next, Some((atom, kind))) => self.parse_quantifier(next, atom, kind)?,
+                (next, Some(atom)) => self.parse_quantifier(next, atom)?,
                 (next, None) => self.after_nothing(next)?,
             };
             ix = next;
@@ -529,7 +354,7 @@ impl Parser<'_> {
     fn after_nothing(&mut self, ix: usize) -> Result<(usize, Node)> {
         let at = self.skip_space_and_empty_quotes(ix);
         if self.byte(at) == Some(b'{') {
-            return self.parse_quantifier(ix, Node::Empty, AtomKind::Other);
+            return self.parse_quantifier(ix, Node::Empty);
         }
         self.no_quantifier(ix)?;
         Ok((ix, Node::Empty))
@@ -550,12 +375,7 @@ impl Parser<'_> {
 
     /// Java drops an empty `\Q\E` before parsing, so a quantifier after one applies to the
     /// atom before it, as in `(?:ab)\Q\E+`.
-    fn parse_quantifier(
-        &mut self,
-        ix: usize,
-        atom: Node,
-        kind: AtomKind,
-    ) -> Result<(usize, Node)> {
+    fn parse_quantifier(&mut self, ix: usize, atom: Node) -> Result<(usize, Node)> {
         let ix = self.skip_space_and_empty_quotes(ix);
         let (ix, lo, hi) = match self.byte(ix) {
             Some(b'?') => (ix + 1, 0, 1),
@@ -564,10 +384,6 @@ impl Parser<'_> {
             Some(b'{') => self.parse_braces(ix)?,
             _ => return Ok((ix, atom)),
         };
-        // Java doesn't count a repeat with a fixed number of iterations as complex
-        if lo != hi {
-            self.branches_and_repeats += 1;
-        }
         let ix = self.skip_space_and_empty_quotes(ix);
         let (mut ix, greedy, possessive) = match self.byte(ix) {
             Some(b'?') => (ix + 1, false, false),
@@ -585,60 +401,23 @@ impl Parser<'_> {
             }
         }
         self.no_quantifier(ix)?;
-        let of_group = kind != AtomKind::Other;
-        let zero_width = atom.is_zero_width();
-        // Java runs a zero-width group a second time when the repeat needs two iterations,
-        // and the second one sees the groups the first one set. Only a repeat can do that.
-        let sees_own_groups = zero_width && lo >= 2 && self.refers_to_own_groups(&atom);
-        let node = if zero_width && !sees_own_groups {
-            // A zero-width expression matches the same however often it is repeated, so the
-            // repeat goes away. Java still checks it in a lookbehind, where a repeated
-            // group needs a body of fixed length unless it is possessive.
-            if of_group && (lo, hi) != (0, 1) && !possessive {
-                let body = Lengths::of(&atom);
-                self.unbounded_repeats += usize::from(!(body.valid && body.fixed));
-            }
-            match (atom, lo, hi) {
-                (Node::Empty, ..) => Node::Empty,
-                (atom, _, 0) => Self::repeated_zero_times(atom),
-                // Java runs a capturing group that may repeat more than once, lazily or not,
-                // but doesn't set it
-                (Node::Group(body), 0, 2..)
-                    if kind == AtomKind::Capture { complex: false } && !possessive =>
-                {
-                    let body = Node::Alt(if greedy {
-                        vec![*body, Node::Empty]
-                    } else {
-                        vec![Node::Empty, *body]
-                    });
-                    Node::Concat(vec![
-                        Node::Alt(vec![Node::Group(Box::new(never())), Node::Empty]),
-                        body,
-                    ])
-                }
-                (atom, 0, _) if !greedy => Node::Alt(vec![Node::Empty, atom]),
-                (atom, 0, _) => Node::Alt(vec![atom, Node::Empty]),
-                (atom, ..) => atom,
-            }
-        } else if hi == 0 {
+        let node = if hi == 0 {
             Self::repeated_zero_times(atom)
+        } else if atom.is_zero_width() {
+            // A zero-width expression matches the same however often it is repeated, so a
+            // repeat only decides whether it is optional. fancy-regex can't repeat a
+            // lookaround.
+            match lo {
+                0 if greedy => Node::Alt(vec![atom, Node::Empty]),
+                0 => Node::Alt(vec![Node::Empty, atom]),
+                _ => atom,
+            }
         } else {
-            // Java doesn't backtrack into a body with a fixed length, which only makes a
-            // difference with `\R`. An optional group is an alternation, which does.
-            let fixed = !(of_group && (lo, hi) == (0, 1))
-                && atom.any(&|n| matches!(n, Node::LineBreak))
-                && Lengths::of(&atom).fixed;
             Node::Repeat {
-                node: Box::new(if fixed {
-                    Node::Atomic(Box::new(atom))
-                } else {
-                    atom
-                }),
+                node: Box::new(Self::atomic_line_break(atom)),
                 lo,
                 hi,
                 greedy,
-                possessive,
-                of_group,
             }
         };
         let node = if possessive {
@@ -647,6 +426,17 @@ impl Parser<'_> {
             node
         };
         Ok((ix, node))
+    }
+
+    /// Java doesn't backtrack into a repeated `\R`, which matches `\r\n` as one line break
+    /// where `\r` and `\n` could be two, so `\R{2}` doesn't match a single `\r\n`. It does
+    /// in a longer body, like `(?:x\R)+`, which isn't reproduced.
+    fn atomic_line_break(atom: Node) -> Node {
+        match atom {
+            Node::LineBreak => Node::Atomic(Box::new(Node::LineBreak)),
+            Node::Group(inner) => Node::Group(Box::new(Self::atomic_line_break(*inner))),
+            atom => atom,
+        }
     }
 
     /// An atom repeated zero times. Java doesn't run it, but a group in it still counts in
@@ -664,19 +454,6 @@ impl Parser<'_> {
                 atom,
             ]),
         ])
-    }
-
-    /// Whether `atom`, which was just parsed, has a backreference to a group in it.
-    fn refers_to_own_groups(&self, atom: &Node) -> bool {
-        let count = std::cell::Cell::new(0);
-        atom.any(&|n| {
-            count.set(count.get() + usize::from(matches!(n, Node::Group(_))));
-            false
-        });
-        let first = self.groups - count.get();
-        atom.any(&|n| {
-            matches!(n, Node::Backref { group, .. } if *group > first && *group <= self.groups)
-        })
     }
 
     /// Parses `{n}`, `{n,}` or `{n,m}` starting at the `{`.
@@ -718,11 +495,7 @@ impl Parser<'_> {
 
     /// Parses one atom, or `None` for something that matches nothing and can't be
     /// repeated, like `(?i)`.
-    fn parse_atom(
-        &mut self,
-        ix: usize,
-        depth: usize,
-    ) -> Result<(usize, Option<(Node, AtomKind)>)> {
+    fn parse_atom(&mut self, ix: usize, depth: usize) -> Result<(usize, Option<Node>)> {
         let c = self.peek(ix).unwrap();
         let next = ix + c.len_utf8();
         let (next, node) = match c {
@@ -773,14 +546,10 @@ impl Parser<'_> {
             '{' => return Ok((ix, None)),
             c => (next, self.literal(c)),
         };
-        Ok((next, Some((node, AtomKind::Other))))
+        Ok((next, Some(node)))
     }
 
-    fn parse_group(
-        &mut self,
-        ix: usize,
-        depth: usize,
-    ) -> Result<(usize, Option<(Node, AtomKind)>)> {
+    fn parse_group(&mut self, ix: usize, depth: usize) -> Result<(usize, Option<Node>)> {
         let depth = depth + 1;
         if depth >= MAX_DEPTH {
             return Err(too_deep());
@@ -834,34 +603,21 @@ impl Parser<'_> {
                 self.group_names.insert(name.clone(), self.groups);
             }
         }
-        let unbounded_repeats = self.unbounded_repeats;
-        let branches_and_repeats = self.branches_and_repeats;
         let (end, child) = self.parse_alt(body, depth)?;
-        let has_unbounded_repeat = self.unbounded_repeats > unbounded_repeats;
         if self.byte(end) != Some(b')') {
             return Err(error(end, "Unclosed group"));
         }
         self.flags = saved_flags;
-        if matches!(kind, Kind::Look(_)) {
-            // Java ignores what is inside a lookaround when it looks at the groups and
-            // repeats around it
-            self.unbounded_repeats = unbounded_repeats;
-            self.branches_and_repeats = branches_and_repeats;
-        }
         let node = match kind {
-            Kind::Capture(_) => (
-                Node::Group(Box::new(child)),
-                AtomKind::Capture {
-                    complex: self.branches_and_repeats > branches_and_repeats,
-                },
-            ),
-            Kind::NonCapture => (child, AtomKind::Group),
-            Kind::Atomic => (Node::Atomic(Box::new(child)), AtomKind::Group),
-            Kind::Look(look @ (Look::Behind | Look::BehindNeg)) => (
-                lookbehind(ix, look, child, has_unbounded_repeat)?,
-                AtomKind::Group,
-            ),
-            Kind::Look(look) => (Node::Look(look, Box::new(child)), AtomKind::Group),
+            Kind::Capture(_) => Node::Group(Box::new(child)),
+            Kind::NonCapture => child,
+            Kind::Atomic => Node::Atomic(Box::new(child)),
+            Kind::Look(Look::Behind | Look::BehindNeg)
+                if child.max_len() > MAX_LOOKBEHIND =>
+            {
+                return Err(unsupported("a lookbehind this long"));
+            }
+            Kind::Look(look) => Node::Look(look, Box::new(child)),
         };
         Ok((end + 1, Some(node)))
     }

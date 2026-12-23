@@ -139,6 +139,94 @@ class Gen:
         return prefix + self.alt(r.choice([1, 1, 2, 2]))
 
 
+class PracticalGen:
+    """Patterns like the ones people write for Spark: no empty groups, no repeats of
+    zero-width things, no backreferences inside lookarounds, only bounded lookbehinds. The
+    differences it finds are the ones worth fixing, where `Gen` also finds the exotic ones."""
+
+    ASSERTS = ["^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z"]
+
+    def __init__(self, rng):
+        self.rng = rng
+        self.groups = 0
+        self.names = []
+
+    def quantifier(self, bounded):
+        r = self.rng
+        if bounded:
+            q = r.choice(["?", "{2}", "{3}", "{0,2}", "{1,2}", "{2,3}"])
+            return q
+        q = r.choice(["?", "*", "+", "?", "*", "+", "{2}", "{3}", "{0,2}", "{1,2}", "{2,3}",
+                      "{1,}", "{2,}", "{0,}"])
+        return q + r.choice(["", "", "", "", "?", "+"])
+
+    def piece(self, depth, look):
+        r = self.rng
+        text, zero_width = self.atom(depth, look)
+        if not zero_width and r.random() < 0.35:
+            text += self.quantifier(look == "behind")
+        return text, zero_width
+
+    def seq(self, depth, look):
+        pieces = [self.piece(depth, look) for _ in range(self.rng.choice([1, 1, 2, 2, 3]))]
+        return "".join(t for t, _ in pieces), all(z for _, z in pieces)
+
+    def alt(self, depth, look):
+        branches = [self.seq(depth, look) for _ in range(self.rng.choice([1, 1, 1, 1, 2, 2]))]
+        return "|".join(t for t, _ in branches), all(z for _, z in branches)
+
+    def group(self, depth, look):
+        r = self.rng
+        kinds = ["cap", "cap", "cap", "non", "non", "named", "atomic"]
+        if look != "behind":
+            kinds += ["ahead", "nahead"]
+        if look is None:
+            kinds += ["behind", "nbehind"]
+        kind = r.choice(kinds)
+        inner_look = {"ahead": "ahead", "nahead": "ahead", "behind": "behind",
+                      "nbehind": "behind"}.get(kind, look)
+        if inner_look == "behind" and look is None:
+            # a lookbehind body is short and has no groups
+            depth = 0
+        if kind in ("cap", "named"):
+            self.groups += 1
+        prefix = {"cap": "(", "non": "(?:", "atomic": "(?>", "ahead": "(?=", "nahead": "(?!",
+                  "behind": "(?<=", "nbehind": "(?<!"}.get(kind)
+        if kind == "named":
+            name = r.choice("nmp") + str(len(self.names))
+            self.names.append(name)
+            prefix = "(?<" + name + ">"
+        body, zero_width = self.alt(depth - 1, inner_look)
+        zero_width = zero_width or kind in ("ahead", "nahead", "behind", "nbehind")
+        return prefix + body + ")", zero_width
+
+    def atom(self, depth, look):
+        r = self.rng
+        weighted = [
+            (30, lambda: (r.choice(LITERALS), False)),
+            (14, lambda: (r.choice(CLASSES), False)),
+            (7 if look is None else 0, lambda: (r.choice(self.ASSERTS), True)),
+            (4 if look is None else 0, lambda: ("\\R", False)),
+            (5 if look is None and self.groups else 0, lambda: (self.backref(), False)),
+        ]
+        if depth > 0:
+            weighted.append((30 if look != "behind" else 0, lambda: self.group(depth, look)))
+        return Gen.pick(self, [w for w in weighted if w[0] > 0])
+
+    def backref(self):
+        r = self.rng
+        if self.names and r.random() < 0.3:
+            return "\\k<" + r.choice(self.names) + ">"
+        return "\\" + str(r.randint(1, self.groups))
+
+    def pattern(self):
+        r = self.rng
+        prefix = ""
+        if r.random() < 0.25:
+            prefix = r.choice(["(?i)", "(?iu)", "(?m)", "(?s)", "(?U)", "(?id)"])
+        return prefix + self.alt(r.choice([1, 1, 2, 2]), None)[0]
+
+
 def make_inputs(rng, count=6):
     inputs = [""]
     while len(inputs) < count:
@@ -147,12 +235,12 @@ def make_inputs(rng, count=6):
     return inputs
 
 
-def generate(seed, count):
+def generate(seed, count, practical):
     rng = random.Random(seed)
     seen = set()
     cases = []
     while len(cases) < count:
-        pattern = Gen(rng).pattern()
+        pattern = (PracticalGen if practical else Gen)(rng).pattern()
         if pattern in seen or len(pattern) > MAX_LENGTH:
             continue
         seen.add(pattern)
@@ -295,6 +383,9 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=3000, help="patterns to generate")
     parser.add_argument("--java", help="path of the JDK 17 `java` binary")
+    parser.add_argument("--exotic", action="store_true",
+                        help="also generate empty groups, repeats of zero-width things, "
+                             "backreferences in lookarounds and other exotic patterns")
     parser.add_argument("--no-shrink", action="store_true")
     parser.add_argument("--shrink-limit", type=int, default=25,
                         help="how many differing patterns of each kind to shrink")
@@ -304,7 +395,7 @@ def main():
     java = find_java(args.java)
     workdir = args.keep or tempfile.mkdtemp(prefix="java-regex-fuzz-")
     os.makedirs(workdir, exist_ok=True)
-    cases = generate(args.seed, args.count)
+    cases = generate(args.seed, args.count, not args.exotic)
     found, output = compare(java, workdir, "fuzz-%d" % args.seed, cases)
     differing = len(set(p for _, p, _ in found))
     print("seed %d: %d patterns, %d differ (files in %s)" %

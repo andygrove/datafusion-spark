@@ -38,13 +38,6 @@ pub(crate) enum Node {
         /// `usize::MAX` for no upper limit.
         hi: usize,
         greedy: bool,
-        /// Whether the repeat was written with a possessive quantifier, like `a*+`. The
-        /// translation wraps such a repeat in an atomic group, this is for working out the
-        /// length of a lookbehind.
-        possessive: bool,
-        /// Whether the repeated atom was written as a group, like `(?:a)*` rather than `a*`,
-        /// which Java treats differently in a lookbehind.
-        of_group: bool,
     },
     /// `\R`, a line break: `\r\n` or one of the vertical whitespace characters.
     LineBreak,
@@ -94,11 +87,6 @@ impl Node {
             Node::Group(node) | Node::Atomic(node) => node.is_zero_width(),
             _ => false,
         }
-    }
-
-    /// Whether the node is one character or class.
-    pub(crate) fn is_single_char(&self) -> bool {
-        matches!(self, Node::Char(_) | Node::Class(_))
     }
 
     /// Whether `f` holds for the node or any node inside it.
@@ -156,6 +144,25 @@ impl Node {
                 count.max(1).saturating_mul(node.size())
             }
             _ => 1,
+        }
+    }
+
+    /// The most characters the node can match, counting an unbounded repeat as its minimum.
+    pub(crate) fn max_len(&self) -> usize {
+        match self {
+            Node::Char(_) | Node::Class(_) => 1,
+            Node::LineBreak => 2,
+            Node::Concat(nodes) => nodes
+                .iter()
+                .map(Node::max_len)
+                .fold(0, usize::saturating_add),
+            Node::Alt(nodes) => nodes.iter().map(Node::max_len).max().unwrap_or(0),
+            Node::Group(node) | Node::Atomic(node) => node.max_len(),
+            Node::Repeat { node, lo, hi, .. } => {
+                let count = if *hi == usize::MAX { *lo } else { *hi };
+                count.saturating_mul(node.max_len())
+            }
+            Node::Empty | Node::Look(..) | Node::Assertion(_) | Node::Backref { .. } => 0,
         }
     }
 

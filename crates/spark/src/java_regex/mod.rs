@@ -23,8 +23,7 @@
 //!   variants of each character.
 //! - JDK 17's `\b`, which differs from both `\w` and the Unicode definition.
 //! - Character properties and classes as defined by JDK 17, which uses Unicode 13.
-//! - JDK quirks, such as how Java works out whether a lookbehind has a maximum length, and
-//!   repeats that don't backtrack into `\R`.
+//! - A few JDK quirks, such as a repeated `\R` not backtracking into itself.
 //!
 //! The rules were found by testing JDK 17 as a black box, not from its source code, and
 //! `tests/java_regex.rs` compares this module with the JVM on a corpus of patterns. Other JDK
@@ -59,16 +58,27 @@
 //!   `(?m)^.*$` on a line of a million characters. A pattern with `\b` finishes compiling the
 //!   first time it is used on text with combining marks or other unusual characters, and can
 //!   return [`Error::Engine`] then.
-//! - A few JDK quirks are not reproduced. Java tries the shortest match of a lookbehind first
-//!   and doesn't backtrack into it, which shows in the groups it sets. It keeps the groups set
-//!   in an atomic group, a possessive repeat or a negative lookaround after backtracking past
-//!   it, and in some other places, such as a failed alternative with a lookahead, a failed
-//!   iteration of a loop, or a lazy loop. The groups set in a lookbehind can come from a match
-//!   that doesn't end where the lookbehind does. A counted loop ends at an iteration that
-//!   matches empty in Java, even below the minimum, where the body matches empty only at some
-//!   positions, like `a(?:\b-?){2}`. A trailing `&&` before the `]` of a class drops part of the class. And a lookbehind
-//!   only tries lengths up to Java's maximum, so it never matches some alternatives with an
-//!   unbounded repeat. `tests/java_regex.rs` lists them all.
+//! - Java rejects a lookbehind that doesn't have "an obvious maximum length", like
+//!   `(?<=(?:ab)+)` or one with a backreference. Its rules depend on how it adds up the
+//!   lengths of the parts in 32-bit arithmetic that wraps around, which is not reproduced.
+//!   Such a lookbehind is accepted here, and where Java accepts one that wraps, like
+//!   `(?<=a*b*)`, Java then never matches it. A lookbehind that can match more than 100,000
+//!   characters gives [`Error::Unsupported`], where Java accepts it.
+//! - A zero-width group that is repeated, like `()*` or `(\b)*`, is set here, where Java
+//!   leaves it unset in most cases. A repeated `\R`, and `\R` in a group of its own, doesn't
+//!   backtrack into itself, as in Java, but a longer repeated body with a `\R` in it, like
+//!   `(?:x\R)+`, does.
+//! - A few other JDK quirks are not reproduced. Java keeps the groups set in an atomic group,
+//!   a possessive repeat or a negative lookaround after backtracking past it, and in some
+//!   other places, such as a failed alternative with a lookahead, a failed iteration of a
+//!   loop, or a lazy loop. Java tries the shortest match of a lookbehind first and doesn't
+//!   backtrack into it, which shows in the groups it sets, and the groups set in a lookbehind
+//!   can come from a match that doesn't end where the lookbehind does. A counted loop ends at
+//!   an iteration that matches empty in Java, even below the minimum, where the body matches
+//!   empty only at some positions, like `a(?:\b-?){2}`. A trailing `&&` before the `]` of a
+//!   class drops part of the class. And a lookbehind only tries lengths up to Java's maximum,
+//!   so it never matches some alternatives with an unbounded repeat. `tests/java_regex.rs`
+//!   lists the differences found by testing.
 //!
 //! [fancy-regex]: https://docs.rs/fancy-regex
 
